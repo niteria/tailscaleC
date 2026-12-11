@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-IMAGE = "ghcr.io/juanfont/headscale:0.29.5"
+IMAGE = "ghcr.io/juanfont/headscale:0.29.8"
 
 
 def capture(*args):

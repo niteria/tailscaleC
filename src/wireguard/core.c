@@ -45,6 +45,10 @@
 // 5.4 Messages
 // Constants
 static const uint8_t CONSTRUCTION[] = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"; // The UTF-8 string literal "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", 37 bytes of output
+#if TSC_ENABLE_HYBRID
+// Tailscale's hybrid post-quantum construction (wireguard-go HybridNoiseConstruction)
+static const uint8_t HYBRID_CONSTRUCTION[] = "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s";
+#endif
 static const uint8_t IDENTIFIER[] = "WireGuard v1 zx2c4 Jason@zx2c4.com"; // The UTF-8 string literal "WireGuard v1 zx2c4 Jason@zx2c4.com", 34 bytes of output
 static const uint8_t LABEL_MAC1[] = "mac1----"; // Label-Mac1 The UTF-8 string literal "mac1----", 8 bytes of output.
 static const uint8_t LABEL_COOKIE[] = "cookie--"; // Label-Cookie The UTF-8 string literal "cookie--", 8 bytes of output
@@ -58,17 +62,25 @@ static const uint8_t zero_key[WIREGUARD_PUBLIC_KEY_LEN] = { 0 };
 
 
 
-void tsc_wgi_init(struct tsc_wg *device) {
+static void initial_hashes(const uint8_t *construction, size_t length, uint8_t *chaining_key, uint8_t *hash) {
 	tsc_wgi_blake2s_ctx ctx;
-	// Pre-calculate chaining key hash
+	// Ci := Hash(Construction)
 	tsc_wgi_blake2s_init(&ctx, WIREGUARD_HASH_LEN, NULL, 0);
-	tsc_wgi_blake2s_update(&ctx, CONSTRUCTION, (sizeof(CONSTRUCTION) - 1));
-	tsc_wgi_blake2s_final(&ctx, device->construction_hash);
-	// Pre-calculate initial handshake hash - uses device->construction_hash calculated above
+	tsc_wgi_blake2s_update(&ctx, construction, length);
+	tsc_wgi_blake2s_final(&ctx, chaining_key);
+	// Hi := Hash(Ci || Identifier)
 	tsc_wgi_blake2s_init(&ctx, WIREGUARD_HASH_LEN, NULL, 0);
-	tsc_wgi_blake2s_update(&ctx, device->construction_hash, sizeof(device->construction_hash));
+	tsc_wgi_blake2s_update(&ctx, chaining_key, WIREGUARD_HASH_LEN);
 	tsc_wgi_blake2s_update(&ctx, IDENTIFIER, (sizeof(IDENTIFIER) - 1));
-	tsc_wgi_blake2s_final(&ctx, device->identifier_hash);
+	tsc_wgi_blake2s_final(&ctx, hash);
+}
+
+void tsc_wgi_init(struct tsc_wg *device) {
+	initial_hashes(CONSTRUCTION, sizeof(CONSTRUCTION) - 1, device->construction_hash, device->identifier_hash);
+#if TSC_ENABLE_HYBRID
+	initial_hashes(HYBRID_CONSTRUCTION, sizeof(HYBRID_CONSTRUCTION) - 1,
+		device->hybrid_construction_hash, device->hybrid_identifier_hash);
+#endif
 }
 
 struct tsc_wg_peer *tsc_wgi_peer_alloc(struct tsc_wg *device) {
@@ -486,6 +498,7 @@ void tsc_wgi_start_session(struct tsc_wg_peer *peer, bool initiator) {
 
 	crypto_zero(&new_keypair, sizeof(struct tsc_wg_keypair));
 	new_keypair.initiator = initiator;
+	new_keypair.hybrid = handshake->hybrid;
 	new_keypair.local_index = handshake->local_index;
 	new_keypair.remote_index = handshake->remote_index;
 
@@ -514,151 +527,200 @@ void tsc_wgi_start_session(struct tsc_wg_peer *peer, bool initiator) {
 	crypto_zero(handshake->remote_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 	crypto_zero(handshake->hash, WIREGUARD_HASH_LEN);
 	crypto_zero(handshake->chaining_key, WIREGUARD_HASH_LEN);
+#if TSC_ENABLE_HYBRID
+	crypto_zero(handshake->kem_seed, sizeof(handshake->kem_seed));
+#endif
 	handshake->remote_index = 0;
 	handshake->local_index = 0;
+	handshake->hybrid = false;
+	handshake->retry = false;
 	handshake->valid = false;
 
 	add_new_keypair(peer, new_keypair);
     crypto_zero(&new_keypair, sizeof(new_keypair));
 }
 
+/* Hybrid messages insert the encrypted ML-KEM field after the ephemeral key. */
+static size_t initiation_kem_len(bool hybrid) {
+	return hybrid ? TSC_WGI_KEM_PUBLIC_LEN + WIREGUARD_AUTHTAG_LEN : 0;
+}
+
+static size_t response_kem_len(bool hybrid) {
+	return hybrid ? TSC_WGI_KEM_CIPHERTEXT_LEN + WIREGUARD_AUTHTAG_LEN : 0;
+}
+
+size_t tsc_wgi_initiation_size(bool hybrid) {
+	return sizeof(struct message_handshake_initiation) + initiation_kem_len(hybrid);
+}
+
+size_t tsc_wgi_response_size(bool hybrid) {
+	return sizeof(struct message_handshake_response) + response_kem_len(hybrid);
+}
+
+static void initial_state(struct tsc_wg *device, bool hybrid, uint8_t *chaining_key, uint8_t *hash) {
+#if TSC_ENABLE_HYBRID
+	if (hybrid) {
+		memcpy(chaining_key, device->hybrid_construction_hash, WIREGUARD_HASH_LEN);
+		memcpy(hash, device->hybrid_identifier_hash, WIREGUARD_HASH_LEN);
+		return;
+	}
+#else
+	(void)hybrid;
+#endif
+	memcpy(chaining_key, device->construction_hash, WIREGUARD_HASH_LEN);
+	memcpy(hash, device->identifier_hash, WIREGUARD_HASH_LEN);
+}
+
+static void add_macs(struct tsc_wg *device, struct tsc_wg_peer *peer, uint8_t *message, size_t len) {
+	// 5.4.4 Cookie MACs
+	// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
+	tsc_wgi_mac(message + len - 2 * WIREGUARD_COOKIE_LEN, message, len - 2 * WIREGUARD_COOKIE_LEN, peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
+	// if Lm = E or Lm >= 120: msg.mac2 := 0, otherwise msg.mac2 := Mac(Lm, msgB)
+	if ((!peer->cookie_valid) || tsc_wgi_expired(device, peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
+		crypto_zero(message + len - WIREGUARD_COOKIE_LEN, WIREGUARD_COOKIE_LEN);
+	} else {
+		tsc_wgi_mac(message + len - WIREGUARD_COOKIE_LEN, message, len - WIREGUARD_COOKIE_LEN, peer->cookie, WIREGUARD_COOKIE_LEN);
+	}
+}
+
 uint8_t tsc_wgi_get_message_type(const uint8_t *data, size_t len) {
 	uint8_t result = MESSAGE_INVALID;
-	if (len >= 4) {
-		if ((data[1] == 0) && (data[2] == 0) && (data[3] == 0)) {
-			switch (data[0]) {
-				case MESSAGE_HANDSHAKE_INITIATION:
-					if (len == sizeof(struct message_handshake_initiation)) {
-						result = MESSAGE_HANDSHAKE_INITIATION;
-					}
-					break;
-				case MESSAGE_HANDSHAKE_RESPONSE:
-					if (len == sizeof(struct message_handshake_response)) {
-						result = MESSAGE_HANDSHAKE_RESPONSE;
-					}
-					break;
-				case MESSAGE_COOKIE_REPLY:
-					if (len == sizeof(struct message_cookie_reply)) {
-						result = MESSAGE_COOKIE_REPLY;
-					}
-					break;
-				case MESSAGE_TRANSPORT_DATA:
-					if (len >= sizeof(struct message_transport_data) + WIREGUARD_AUTHTAG_LEN) {
-						result = MESSAGE_TRANSPORT_DATA;
-					}
-					break;
-				default:
-					break;
-			}
+	// Tailscale marks retried handshakes in the top bit of the type field.
+	// The flag is not authenticated; other message types must not carry it.
+	const bool retry = len >= 4 && data[3] == 0x80;
+	if (len >= 4 && data[1] == 0 && data[2] == 0 && (data[3] == 0 || retry)) {
+		switch (data[0]) {
+			case MESSAGE_HANDSHAKE_INITIATION:
+				if (len == tsc_wgi_initiation_size(false) ||
+						(TSC_ENABLE_HYBRID && len == tsc_wgi_initiation_size(true))) {
+					result = MESSAGE_HANDSHAKE_INITIATION;
+				}
+				break;
+			case MESSAGE_HANDSHAKE_RESPONSE:
+				if (len == tsc_wgi_response_size(false) ||
+						(TSC_ENABLE_HYBRID && len == tsc_wgi_response_size(true))) {
+					result = MESSAGE_HANDSHAKE_RESPONSE;
+				}
+				break;
+			case MESSAGE_COOKIE_REPLY:
+				if (!retry && len == sizeof(struct message_cookie_reply)) {
+					result = MESSAGE_COOKIE_REPLY;
+				}
+				break;
+			case MESSAGE_TRANSPORT_DATA:
+				if (!retry && len >= sizeof(struct message_transport_data) + WIREGUARD_AUTHTAG_LEN) {
+					result = MESSAGE_TRANSPORT_DATA;
+				}
+				break;
+			default:
+				break;
 		}
 	}
 	return result;
 }
 
-struct tsc_wg_peer *tsc_wgi_process_initiation_message(struct tsc_wg *device, struct message_handshake_initiation *msg) {
+struct tsc_wg_peer *tsc_wgi_process_initiation_message(struct tsc_wg *device, const uint8_t *msg, size_t length) {
 	struct tsc_wg_peer *ret_peer = NULL;
 	struct tsc_wg_peer *peer = NULL;
 	struct tsc_wg_handshake *handshake;
+	const bool hybrid = length != tsc_wgi_initiation_size(false);
+	const size_t kem_len = initiation_kem_len(hybrid);
+	const uint8_t *ephemeral = msg + 8;
+	const uint8_t *enc_static = ephemeral + WIREGUARD_PUBLIC_KEY_LEN + kem_len;
+	const uint8_t *enc_timestamp = enc_static + WIREGUARD_PUBLIC_KEY_LEN + WIREGUARD_AUTHTAG_LEN;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
 	uint8_t hash[WIREGUARD_HASH_LEN];
 	uint8_t s[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t e[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t t[WIREGUARD_TAI64N_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
+	uint64_t static_nonce = 0;
 	uint64_t now;
 	bool rate_limit;
 	bool replay;
 
 	// We are the responder, other end is the initiator
+	if (length != tsc_wgi_initiation_size(hybrid) || (hybrid && !TSC_ENABLE_HYBRID)) return NULL;
 
-	// Ci := Hash(Construction) (precalculated hash)
-	memcpy(chaining_key, device->construction_hash, WIREGUARD_HASH_LEN);
-
-	// Hi := Hash(Ci || Identifier
-	memcpy(hash, device->identifier_hash, WIREGUARD_HASH_LEN);
+	// Ci := Hash(Construction), Hi := Hash(Ci || Identifier) (precalculated)
+	initial_state(device, hybrid, chaining_key, hash);
 
 	// Hi := Hash(Hi || Spubr)
 	tsc_wgi_mix_hash(hash, device->public_key, WIREGUARD_PUBLIC_KEY_LEN);
 
-	 // Ci := Kdf1(Ci, Epubi)
-	tsc_wgi_kdf1(chaining_key, chaining_key, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
-
-	// msg.ephemeral := Epubi
-	memcpy(e, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Ci := Kdf1(Ci, Epubi)
+	tsc_wgi_kdf1(chaining_key, chaining_key, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// Hi := Hash(Hi || msg.ephemeral)
-	tsc_wgi_mix_hash(hash, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	tsc_wgi_mix_hash(hash, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// Calculate DH(Eprivi,Spubr)
-	tsc_wgi_x25519(dh_calculation, device->private_key, e);
-	if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
+	tsc_wgi_x25519(dh_calculation, device->private_key, ephemeral);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto cleanup;
 
-		// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
-		tsc_wgi_kdf2(chaining_key, key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+	// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
+	tsc_wgi_kdf2(chaining_key, key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// msg.static := AEAD(k, 0, Spubi, Hi)
-		if (tsc_wgi_aead_decrypt(s, msg->enc_static, sizeof(msg->enc_static), hash, WIREGUARD_HASH_LEN, 0, key)) {
-			// Hi := Hash(Hi || msg.static)
-			tsc_wgi_mix_hash(hash, msg->enc_static, sizeof(msg->enc_static));
+#if TSC_ENABLE_HYBRID
+	if (hybrid) {
+		// msg.kem := AEAD(k, 0, EKEMpubi, Hi); the key is kept for the response
+		const uint8_t *enc_kem = ephemeral + WIREGUARD_PUBLIC_KEY_LEN;
+		if (!tsc_wgi_aead_decrypt(device->kem_scratch, enc_kem, kem_len, hash, WIREGUARD_HASH_LEN, 0, key) ||
+				!tsc_wgi_kem_check(device->kem_scratch)) goto cleanup;
+		// Hi := Hash(Hi || msg.kem)
+		tsc_wgi_mix_hash(hash, enc_kem, kem_len);
+		static_nonce = 1;
+	}
+#endif
 
-			peer = tsc_wgi_peer_lookup_by_pubkey(device, s);
-			if (!peer && device->resolve_peer)
-				peer = device->resolve_peer(device->hooks.user, device, s);
-			if (peer) {
-				handshake = &peer->handshake;
+	// msg.static := AEAD(k, 0 (hybrid: 1), Spubi, Hi)
+	if (!tsc_wgi_aead_decrypt(s, enc_static, WIREGUARD_PUBLIC_KEY_LEN + WIREGUARD_AUTHTAG_LEN, hash, WIREGUARD_HASH_LEN, static_nonce, key)) goto cleanup;
+	// Hi := Hash(Hi || msg.static)
+	tsc_wgi_mix_hash(hash, enc_static, WIREGUARD_PUBLIC_KEY_LEN + WIREGUARD_AUTHTAG_LEN);
 
-				// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
-				tsc_wgi_kdf2(chaining_key, key, chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
+	peer = tsc_wgi_peer_lookup_by_pubkey(device, s);
+	if (!peer && device->resolve_peer)
+		peer = device->resolve_peer(device->hooks.user, device, s);
+	// Both ends must expect the same kind of handshake; there is no fallback.
+	if (!peer || peer->hybrid != hybrid) goto cleanup;
+	handshake = &peer->handshake;
 
-				// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
-				if (tsc_wgi_aead_decrypt(t, msg->enc_timestamp, sizeof(msg->enc_timestamp), hash, WIREGUARD_HASH_LEN, 0, key)) {
-					// Hi := Hash(Hi || msg.timestamp)
-					tsc_wgi_mix_hash(hash, msg->enc_timestamp, sizeof(msg->enc_timestamp));
+	// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
+	tsc_wgi_kdf2(chaining_key, key, chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
 
-					now = tsc_wgi_sys_now(device);
+	// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
+	if (!tsc_wgi_aead_decrypt(t, enc_timestamp, WIREGUARD_TAI64N_LEN + WIREGUARD_AUTHTAG_LEN, hash, WIREGUARD_HASH_LEN, 0, key)) goto cleanup;
+	// Hi := Hash(Hi || msg.timestamp)
+	tsc_wgi_mix_hash(hash, enc_timestamp, WIREGUARD_TAI64N_LEN + WIREGUARD_AUTHTAG_LEN);
 
-					// Check that timestamp is increasing and we haven't had too many initiations (should only get one per peer every 5 seconds max?)
-					replay = (memcmp(t, peer->greatest_timestamp, WIREGUARD_TAI64N_LEN) <= 0); // tai64n is big endian so we can use memcmp to compare
-					rate_limit = peer->initiation_received && (now - peer->last_initiation_rx) < 500;
+	now = tsc_wgi_sys_now(device);
 
-					if (!replay && !rate_limit) {
-						// Success! Copy everything to peer
-                        /* Crossed initiations replace the single Noise state.
-                         * Preserve our retry intent until the responder keys
-                         * are confirmed, rather than waiting for key expiry. */
-                        if (handshake->valid && handshake->initiator)
-                            peer->send_handshake = true;
-						peer->last_initiation_rx = now;
-                        peer->initiation_received = true;
-						if (memcmp(t, peer->greatest_timestamp, WIREGUARD_TAI64N_LEN) > 0) {
-							memcpy(peer->greatest_timestamp, t, WIREGUARD_TAI64N_LEN);
-							// TODO: Need to notify if the higher layers want to persist latest timestamp/nonce somewhere
-						}
-						memcpy(handshake->remote_ephemeral, e, WIREGUARD_PUBLIC_KEY_LEN);
-						memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
-						memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
-						handshake->remote_index = U8TO32_LITTLE(msg->sender);
-						handshake->valid = true;
-						handshake->initiator = false;
-						ret_peer = peer;
+	// Check that timestamp is increasing and we haven't had too many initiations (should only get one per peer every 5 seconds max?)
+	replay = (memcmp(t, peer->greatest_timestamp, WIREGUARD_TAI64N_LEN) <= 0); // tai64n is big endian so we can use memcmp to compare
+	rate_limit = peer->initiation_received && (now - peer->last_initiation_rx) < 500;
 
-					} else {
-						// Ignore
-					}
-				} else {
-					// Failed to decrypt
-				}
-			} else {
-				// peer not found
-			}
-		} else {
-			// Failed to decrypt
-		}
-	} else {
-		// Bad X25519
+	if (!replay && !rate_limit) {
+		// Success! Copy everything to peer
+		/* Crossed initiations replace the single Noise state.
+		 * Preserve our retry intent until the responder keys
+		 * are confirmed, rather than waiting for key expiry. */
+		if (handshake->valid && handshake->initiator)
+			peer->send_handshake = true;
+		peer->last_initiation_rx = now;
+		peer->initiation_received = true;
+		memcpy(peer->greatest_timestamp, t, WIREGUARD_TAI64N_LEN);
+		memcpy(handshake->remote_ephemeral, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
+		memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
+		handshake->remote_index = U8TO32_LITTLE(msg + 4);
+		handshake->valid = true;
+		handshake->initiator = false;
+		handshake->hybrid = hybrid;
+		handshake->retry = (msg[3] & 0x80) != 0;
+		ret_peer = peer;
 	}
 
+cleanup:
 	crypto_zero(key, sizeof(key));
 	crypto_zero(hash, sizeof(hash));
 	crypto_zero(chaining_key, sizeof(chaining_key));
@@ -667,88 +729,82 @@ struct tsc_wg_peer *tsc_wgi_process_initiation_message(struct tsc_wg *device, st
 	return ret_peer;
 }
 
-bool tsc_wgi_process_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_response *src) {
+bool tsc_wgi_process_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, const uint8_t *src, size_t length) {
 	struct tsc_wg_handshake *handshake = &peer->handshake;
-
+	const bool hybrid = length != tsc_wgi_response_size(false);
+	const size_t kem_len = response_kem_len(hybrid);
+	const uint8_t *ephemeral = src + 12;
+	const uint8_t *enc_empty = ephemeral + WIREGUARD_PUBLIC_KEY_LEN + kem_len;
 	bool result = false;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t hash[WIREGUARD_HASH_LEN];
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
-	uint8_t e[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t ephemeral_private[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t static_private[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t tau[WIREGUARD_PUBLIC_KEY_LEN];
 
-	if (handshake->valid && handshake->initiator) {
+	if (!handshake->valid || !handshake->initiator || length != tsc_wgi_response_size(hybrid) ||
+			handshake->hybrid != hybrid || peer->hybrid != hybrid) return false;
 
-		memcpy(hash, handshake->hash, WIREGUARD_HASH_LEN);
-		memcpy(chaining_key, handshake->chaining_key, WIREGUARD_HASH_LEN);
-		memcpy(ephemeral_private, handshake->ephemeral_private, WIREGUARD_PUBLIC_KEY_LEN);
-		memcpy(preshared_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
+	memcpy(hash, handshake->hash, WIREGUARD_HASH_LEN);
+	memcpy(chaining_key, handshake->chaining_key, WIREGUARD_HASH_LEN);
 
-		// (Eprivr, Epubr) := DH-Generate()
-		// Not required
+	// Cr := Kdf1(Cr,Epubr)
+	tsc_wgi_kdf1(chaining_key, chaining_key, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// Cr := Kdf1(Cr,Epubr)
-		tsc_wgi_kdf1(chaining_key, chaining_key, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Hr := Hash(Hr || msg.ephemeral)
+	tsc_wgi_mix_hash(hash, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// msg.ephemeral := Epubr
-		memcpy(e, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Calculate DH(Eprivr, Epubi)
+	tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, ephemeral);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto cleanup;
 
-		// Hr := Hash(Hr || msg.ephemeral)
-		tsc_wgi_mix_hash(hash, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
-
+#if TSC_ENABLE_HYBRID
+	if (hybrid) {
+		const uint8_t *enc_kem = ephemeral + WIREGUARD_PUBLIC_KEY_LEN;
+		uint8_t shared[32];
+		bool decapsulated;
+		// (Cr, k) := Kdf2(Cr, DH(Eprivr, Epubi)); msg.kem := AEAD(k, 0, ct, Hr)
+		tsc_wgi_kdf2(chaining_key, key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+		if (!tsc_wgi_aead_decrypt(device->kem_scratch, enc_kem, kem_len, hash, WIREGUARD_HASH_LEN, 0, key)) goto cleanup;
+		// Hr := Hash(Hr || msg.kem)
+		tsc_wgi_mix_hash(hash, enc_kem, kem_len);
+		// Cr := Kdf1(Cr, Decapsulate(EKEMprivi, ct))
+		decapsulated = tsc_wgi_kem_decapsulate(shared, device->kem_scratch, handshake->kem_seed);
+		if (decapsulated) tsc_wgi_kdf1(chaining_key, chaining_key, shared, sizeof(shared));
+		crypto_zero(shared, sizeof(shared));
+		if (!decapsulated) goto cleanup;
+	} else
+#endif
+	{
 		// Cr := Kdf1(Cr, DH(Eprivr, Epubi))
-		// Calculate DH(Eprivr, Epubi)
-		tsc_wgi_x25519(dh_calculation, ephemeral_private, e);
-		if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-			tsc_wgi_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
-
-			// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
-			// CalculateDH(Eprivr, Spubi)
-			tsc_wgi_x25519(dh_calculation, device->private_key, e);
-			if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-				tsc_wgi_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
-
-				// (Cr, t, k) := Kdf3(Cr, Q)
-				tsc_wgi_kdf3(chaining_key, tau, key, chaining_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
-
-				// Hr := Hash(Hr | t)
-				tsc_wgi_mix_hash(hash, tau, WIREGUARD_HASH_LEN);
-
-				// msg.empty := AEAD(k, 0, E, Hr)
-				if (tsc_wgi_aead_decrypt(NULL, src->enc_empty, sizeof(src->enc_empty), hash, WIREGUARD_HASH_LEN, 0, key)) {
-					// Hr := Hash(Hr | msg.empty)
-					// Not required as discarded
-
-					//Copy details to handshake
-					memcpy(handshake->remote_ephemeral, e, WIREGUARD_HASH_LEN);
-					memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
-					memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
-					handshake->remote_index = U8TO32_LITTLE(src->sender);
-
-					result = true;
-				} else {
-					// Decrypt failed
-				}
-
-			} else {
-				// X25519 fail
-			}
-
-		} else {
-			// X25519 fail
-		}
-
+		tsc_wgi_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 	}
+
+	// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
+	tsc_wgi_x25519(dh_calculation, device->private_key, ephemeral);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto cleanup;
+	tsc_wgi_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+
+	// (Cr, t, k) := Kdf3(Cr, Q)
+	tsc_wgi_kdf3(chaining_key, tau, key, chaining_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
+
+	// Hr := Hash(Hr | t)
+	tsc_wgi_mix_hash(hash, tau, WIREGUARD_HASH_LEN);
+
+	// msg.empty := AEAD(k, 0, E, Hr)
+	if (tsc_wgi_aead_decrypt(NULL, enc_empty, WIREGUARD_AUTHTAG_LEN, hash, WIREGUARD_HASH_LEN, 0, key)) {
+		// Hr := Hash(Hr | msg.empty) is not required as it is discarded
+		memcpy(handshake->remote_ephemeral, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
+		memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
+		handshake->remote_index = U8TO32_LITTLE(src + 4);
+		result = true;
+	}
+
+cleanup:
 	crypto_zero(key, sizeof(key));
 	crypto_zero(hash, sizeof(hash));
 	crypto_zero(chaining_key, sizeof(chaining_key));
-	crypto_zero(ephemeral_private, sizeof(ephemeral_private));
-	crypto_zero(static_private, sizeof(static_private));
-	crypto_zero(preshared_key, sizeof(preshared_key));
 	crypto_zero(dh_calculation, sizeof(dh_calculation));
 	crypto_zero(tau, sizeof(tau));
 
@@ -777,89 +833,91 @@ bool tsc_wgi_process_cookie_message(struct tsc_wg *device, struct tsc_wg_peer *p
 	return result;
 }
 
-bool tsc_wgi_create_handshake_initiation(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_initiation *dst) {
+bool tsc_wgi_create_handshake_initiation(struct tsc_wg *device, struct tsc_wg_peer *peer, uint8_t *dst, size_t *length, bool retry) {
+	struct tsc_wg_handshake *handshake = &peer->handshake;
+	const bool hybrid = peer->hybrid;
+	const size_t kem_len = initiation_kem_len(hybrid);
+	const size_t len = tsc_wgi_initiation_size(hybrid);
+	uint8_t *ephemeral = dst + 8;
+	uint8_t *enc_static = ephemeral + WIREGUARD_PUBLIC_KEY_LEN + kem_len;
+	uint8_t *enc_timestamp = enc_static + WIREGUARD_PUBLIC_KEY_LEN + WIREGUARD_AUTHTAG_LEN;
 	uint8_t timestamp[WIREGUARD_TAI64N_LEN];
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
+	uint64_t static_nonce = 0;
 	bool result = false;
 
-	struct tsc_wg_handshake *handshake = &peer->handshake;
+	memset(dst, 0, len);
+	if (hybrid && !TSC_ENABLE_HYBRID) return false;
 
-	memset(dst, 0, sizeof(struct message_handshake_initiation));
-
-	// Ci := Hash(Construction) (precalculated hash)
-	memcpy(handshake->chaining_key, device->construction_hash, WIREGUARD_HASH_LEN);
-
-	// Hi := Hash(Ci || Identifier)
-	memcpy(handshake->hash, device->identifier_hash, WIREGUARD_HASH_LEN);
+	// Ci := Hash(Construction), Hi := Hash(Ci || Identifier) (precalculated)
+	initial_state(device, hybrid, handshake->chaining_key, handshake->hash);
 
 	// Hi := Hash(Hi || Spubr)
 	tsc_wgi_mix_hash(handshake->hash, peer->public_key, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// (Eprivi, Epubi) := DH-Generate()
 	tsc_wgi_generate_private_key(device, handshake->ephemeral_private);
-	if (tsc_wgi_generate_public_key(dst->ephemeral, handshake->ephemeral_private)) {
+	if (!tsc_wgi_generate_public_key(ephemeral, handshake->ephemeral_private)) goto initiation_cleanup;
 
-		// Ci := Kdf1(Ci, Epubi)
-		tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Ci := Kdf1(Ci, Epubi)
+	tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// msg.ephemeral := Epubi
-		// Done above - public keys is calculated into dst->ephemeral
+	// Hi := Hash(Hi || msg.ephemeral)
+	tsc_wgi_mix_hash(handshake->hash, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// Hi := Hash(Hi || msg.ephemeral)
-		tsc_wgi_mix_hash(handshake->hash, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Calculate DH(Eprivi,Spubr)
+	tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto initiation_cleanup;
 
-		// Calculate DH(Eprivi,Spubr)
-		tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
-		if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
+	// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
+	tsc_wgi_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
-			// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
-			tsc_wgi_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
-
-			// msg.static := AEAD(k,0,Spubi, Hi)
-			if (!tsc_wgi_aead_encrypt(dst->enc_static, device->public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key)) goto initiation_cleanup;
-
-			// Hi := Hash(Hi || msg.static)
-			tsc_wgi_mix_hash(handshake->hash, dst->enc_static, sizeof(dst->enc_static));
-
-			// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
-			// note DH(Sprivi,Spubr) is precomputed per peer
-			tsc_wgi_kdf2(handshake->chaining_key, key, handshake->chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
-
-			// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
-			tsc_wgi_tai64n_now(device, timestamp);
-			if (!tsc_wgi_aead_encrypt(dst->enc_timestamp, timestamp, WIREGUARD_TAI64N_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key)) goto initiation_cleanup;
-
-			// Hi := Hash(Hi || msg.timestamp)
-			tsc_wgi_mix_hash(handshake->hash, dst->enc_timestamp, sizeof(dst->enc_timestamp));
-
-			dst->type = MESSAGE_HANDSHAKE_INITIATION;
-			U32TO8_LITTLE(dst->sender, tsc_wgi_generate_unique_index(device));
-
-			handshake->valid = true;
-			handshake->initiator = true;
-			handshake->local_index = U8TO32_LITTLE(dst->sender);
-
-			result = true;
-		}
+#if TSC_ENABLE_HYBRID
+	if (hybrid) {
+		// (EKEMprivi, EKEMpubi) := KEM-Generate(); msg.kem := AEAD(k, 0, EKEMpubi, Hi)
+		uint8_t *enc_kem = ephemeral + WIREGUARD_PUBLIC_KEY_LEN;
+		tsc_wgi_random_bytes(device, handshake->kem_seed, sizeof(handshake->kem_seed));
+		if (!tsc_wgi_kem_public(device->kem_scratch, handshake->kem_seed) ||
+				!tsc_wgi_aead_encrypt(enc_kem, device->kem_scratch, TSC_WGI_KEM_PUBLIC_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key))
+			goto initiation_cleanup;
+		// Hi := Hash(Hi || msg.kem)
+		tsc_wgi_mix_hash(handshake->hash, enc_kem, kem_len);
+		static_nonce = 1;
 	}
+#endif
 
-	if (result) {
-		// 5.4.4 Cookie MACs
-		// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
-		// The value Hash(Label-Mac1 || Spubm' ) above can be pre-computed
-		tsc_wgi_mac(dst->mac1, dst, (sizeof(struct message_handshake_initiation)-(2*WIREGUARD_COOKIE_LEN)), peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
+	// msg.static := AEAD(k, 0 (hybrid: 1), Spubi, Hi)
+	if (!tsc_wgi_aead_encrypt(enc_static, device->public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, static_nonce, key)) goto initiation_cleanup;
 
-		// if Lm = E or Lm ≥ 120:
-		if ((!peer->cookie_valid) || tsc_wgi_expired(device, peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
-			// msg.mac2 := 0
-			crypto_zero(dst->mac2, WIREGUARD_COOKIE_LEN);
-		} else {
-			// msg.mac2 := Mac(Lm, msgB)
-			tsc_wgi_mac(dst->mac2, dst, (sizeof(struct message_handshake_initiation)-(WIREGUARD_COOKIE_LEN)), peer->cookie, WIREGUARD_COOKIE_LEN);
+	// Hi := Hash(Hi || msg.static)
+	tsc_wgi_mix_hash(handshake->hash, enc_static, WIREGUARD_PUBLIC_KEY_LEN + WIREGUARD_AUTHTAG_LEN);
 
-		}
-	}
+	// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
+	// note DH(Sprivi,Spubr) is precomputed per peer
+	tsc_wgi_kdf2(handshake->chaining_key, key, handshake->chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
+
+	// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
+	tsc_wgi_tai64n_now(device, timestamp);
+	if (!tsc_wgi_aead_encrypt(enc_timestamp, timestamp, WIREGUARD_TAI64N_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key)) goto initiation_cleanup;
+
+	// Hi := Hash(Hi || msg.timestamp)
+	tsc_wgi_mix_hash(handshake->hash, enc_timestamp, WIREGUARD_TAI64N_LEN + WIREGUARD_AUTHTAG_LEN);
+
+	dst[0] = MESSAGE_HANDSHAKE_INITIATION;
+	// wireguard-go flags retried hybrid initiations; MACs cover the flag.
+	if (hybrid && retry) dst[3] = 0x80;
+	U32TO8_LITTLE(dst + 4, tsc_wgi_generate_unique_index(device));
+
+	handshake->valid = true;
+	handshake->initiator = true;
+	handshake->hybrid = hybrid;
+	handshake->retry = false;
+	handshake->local_index = U8TO32_LITTLE(dst + 4);
+
+	add_macs(device, peer, dst, len);
+	*length = len;
+	result = true;
 
 initiation_cleanup:
 	crypto_zero(timestamp, sizeof(timestamp));
@@ -868,88 +926,91 @@ initiation_cleanup:
 	return result;
 }
 
-bool tsc_wgi_create_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_response *dst) {
+bool tsc_wgi_create_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, uint8_t *dst, size_t *length) {
 	struct tsc_wg_handshake *handshake = &peer->handshake;
+	const bool hybrid = handshake->hybrid;
+	const size_t kem_len = response_kem_len(hybrid);
+	const size_t len = tsc_wgi_response_size(hybrid);
+	uint8_t *ephemeral = dst + 12;
+	uint8_t *enc_empty = ephemeral + WIREGUARD_PUBLIC_KEY_LEN + kem_len;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t tau[WIREGUARD_HASH_LEN];
 	bool result = false;
 
-	memset(dst, 0, sizeof(struct message_handshake_response));
+	memset(dst, 0, len);
 
-	if (handshake->valid && !handshake->initiator) {
+	if (!handshake->valid || handshake->initiator || (hybrid && !TSC_ENABLE_HYBRID)) return false;
 
-		// (Eprivr, Epubr) := DH-Generate()
-		tsc_wgi_generate_private_key(device, handshake->ephemeral_private);
-		if (tsc_wgi_generate_public_key(dst->ephemeral, handshake->ephemeral_private)) {
+	// (Eprivr, Epubr) := DH-Generate()
+	tsc_wgi_generate_private_key(device, handshake->ephemeral_private);
+	if (!tsc_wgi_generate_public_key(ephemeral, handshake->ephemeral_private)) goto response_cleanup;
 
-			// Cr := Kdf1(Cr,Epubr)
-			tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Cr := Kdf1(Cr,Epubr)
+	tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-			// msg.ephemeral := Epubr
-			// Copied above when generated
+	// Hr := Hash(Hr || msg.ephemeral)
+	tsc_wgi_mix_hash(handshake->hash, ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
-			// Hr := Hash(Hr || msg.ephemeral)
-			tsc_wgi_mix_hash(handshake->hash, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	// Calculate DH(Eprivr, Epubi)
+	tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, handshake->remote_ephemeral);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto response_cleanup;
 
-			// Cr := Kdf1(Cr, DH(Eprivr, Epubi))
-			// Calculate DH(Eprivi,Spubr)
-			tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, handshake->remote_ephemeral);
-			if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-				tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
-
-				// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
-				// Calculate DH(Eprivi,Spubr)
-				tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
-				if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-					tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
-
-					// (Cr, t, k) := Kdf3(Cr, Q)
-					tsc_wgi_kdf3(handshake->chaining_key, tau, key, handshake->chaining_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
-
-					// Hr := Hash(Hr | t)
-					tsc_wgi_mix_hash(handshake->hash, tau, WIREGUARD_HASH_LEN);
-
-					// msg.empty := AEAD(k, 0, E, Hr)
-					if (!tsc_wgi_aead_encrypt(dst->enc_empty, NULL, 0, handshake->hash, WIREGUARD_HASH_LEN, 0, key)) goto response_cleanup;
-
-					// Hr := Hash(Hr | msg.empty)
-					tsc_wgi_mix_hash(handshake->hash, dst->enc_empty, sizeof(dst->enc_empty));
-
-					dst->type = MESSAGE_HANDSHAKE_RESPONSE;
-					U32TO8_LITTLE(dst->receiver, handshake->remote_index);
-					U32TO8_LITTLE(dst->sender, tsc_wgi_generate_unique_index(device));
-					// Update handshake object too
-					handshake->local_index = U8TO32_LITTLE(dst->sender);
-
-					result = true;
-				} else {
-					// Bad x25519
-				}
-			} else {
-				// Bad x25519
-			}
-
-		} else {
-			// Failed to generate DH
+#if TSC_ENABLE_HYBRID
+	if (hybrid) {
+		// The initiation left the peer's encapsulation key in kem_scratch.
+		uint8_t *enc_kem = ephemeral + WIREGUARD_PUBLIC_KEY_LEN;
+		uint8_t coins[32], shared[32];
+		bool encapsulated;
+		// (Cr, k) := Kdf2(Cr, DH(Eprivr, Epubi))
+		tsc_wgi_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+		// (ct, ss) := Encapsulate(EKEMpubi); msg.kem := AEAD(k, 0, ct, Hr)
+		tsc_wgi_random_bytes(device, coins, sizeof(coins));
+		encapsulated = tsc_wgi_kem_encapsulate(enc_kem, shared, device->kem_scratch, coins) &&
+			tsc_wgi_aead_encrypt(enc_kem, enc_kem, TSC_WGI_KEM_CIPHERTEXT_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+		if (encapsulated) {
+			// Hr := Hash(Hr || msg.kem); Cr := Kdf1(Cr, ss)
+			tsc_wgi_mix_hash(handshake->hash, enc_kem, kem_len);
+			tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, shared, sizeof(shared));
 		}
+		crypto_zero(coins, sizeof(coins));
+		crypto_zero(shared, sizeof(shared));
+		if (!encapsulated) goto response_cleanup;
+	} else
+#endif
+	{
+		// Cr := Kdf1(Cr, DH(Eprivr, Epubi))
+		tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 	}
 
-	if (result) {
-		// 5.4.4 Cookie MACs
-		// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
-		// The value Hash(Label-Mac1 || Spubm' ) above can be pre-computed
-		tsc_wgi_mac(dst->mac1, dst, (sizeof(struct message_handshake_response)-(2*WIREGUARD_COOKIE_LEN)), peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
+	// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
+	tsc_wgi_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
+	if (crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) goto response_cleanup;
+	tsc_wgi_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// if Lm = E or Lm ≥ 120:
-		if ((!peer->cookie_valid) || tsc_wgi_expired(device, peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
-			// msg.mac2 := 0
-			crypto_zero(dst->mac2, WIREGUARD_COOKIE_LEN);
-		} else {
-			// msg.mac2 := Mac(Lm, msgB)
-			tsc_wgi_mac(dst->mac2, dst, (sizeof(struct message_handshake_response)-(WIREGUARD_COOKIE_LEN)), peer->cookie, WIREGUARD_COOKIE_LEN);
-		}
-	}
+	// (Cr, t, k) := Kdf3(Cr, Q)
+	tsc_wgi_kdf3(handshake->chaining_key, tau, key, handshake->chaining_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
+
+	// Hr := Hash(Hr | t)
+	tsc_wgi_mix_hash(handshake->hash, tau, WIREGUARD_HASH_LEN);
+
+	// msg.empty := AEAD(k, 0, E, Hr)
+	if (!tsc_wgi_aead_encrypt(enc_empty, NULL, 0, handshake->hash, WIREGUARD_HASH_LEN, 0, key)) goto response_cleanup;
+
+	// Hr := Hash(Hr | msg.empty)
+	tsc_wgi_mix_hash(handshake->hash, enc_empty, WIREGUARD_AUTHTAG_LEN);
+
+	dst[0] = MESSAGE_HANDSHAKE_RESPONSE;
+	// wireguard-go echoes the retry flag of a hybrid initiation.
+	if (hybrid && handshake->retry) dst[3] = 0x80;
+	U32TO8_LITTLE(dst + 8, handshake->remote_index);
+	U32TO8_LITTLE(dst + 4, tsc_wgi_generate_unique_index(device));
+	// Update handshake object too
+	handshake->local_index = U8TO32_LITTLE(dst + 4);
+
+	add_macs(device, peer, dst, len);
+	*length = len;
+	result = true;
 
 response_cleanup:
 	crypto_zero(key, sizeof(key));

@@ -97,6 +97,8 @@ install(FILES src/discovery/LICENSE.tailtiny
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tailscalec")
 install(FILES src/tcp/lwip/LICENSE
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tailscalec/lwip")
+install(FILES third_party/mlkem-native/LICENSE
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tailscalec/mlkem-native")
 endif()
 if(TSC_TLS AND NOT TSC_MBEDTLS_ROOT)
     find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL)

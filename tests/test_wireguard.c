@@ -1,4 +1,6 @@
 #include "tailscalec/wireguard.h"
+#include "tailscalec/crypto.h"
+#include "crypto.h"
 #include "check.h"
 #include "../third_party/wireguard/crypto/refc/blake2s.h"
 #include <limits.h>
@@ -372,7 +374,8 @@ static void replace_mac1(tsc_wg *receiver, uint8_t *packet, size_t length)
 {
     /* MAC1 uses only the receiver's public key. An active attacker can forge
      * it, so malformed Noise fields must also fail after a correct MAC1. */
-    CHECK(length == TSC_WG_INITIATION_SIZE || length == TSC_WG_RESPONSE_SIZE);
+    CHECK(length == TSC_WG_INITIATION_SIZE || length == TSC_WG_RESPONSE_SIZE ||
+          length == TSC_WG_HYBRID_INITIATION_SIZE || length == TSC_WG_HYBRID_RESPONSE_SIZE);
     CHECK(blake2s(packet + length - 32, 16, receiver->label_mac1_key, 32,
                    packet, length - 32) == 0);
 }
@@ -750,6 +753,212 @@ static void test_argument_bounds(void)
     tsc_wg_destroy(NULL);
 }
 
+#if TSC_ENABLE_HYBRID
+static void hybrid_fixture(fixture *f, bool a_hybrid, bool b_hybrid)
+{
+    fixture_init(f);
+    CHECK(tsc_wg_peer_set_hybrid(&f->a, A_PEER, a_hybrid) == TSC_OK);
+    CHECK(tsc_wg_peer_set_hybrid(&f->b, B_PEER, b_hybrid) == TSC_OK);
+}
+
+/* A full hybrid handshake started by `from`, then one payload each way. */
+static void hybrid_establish(tsc_wg *from, size_t from_peer, tsc_wg *to, size_t to_peer)
+{
+    uint8_t initiation[PACKET_CAPACITY], response[PACKET_CAPACITY];
+    uint8_t confirmation[PACKET_CAPACITY], output[PACKET_CAPACITY];
+    size_t length;
+    tsc_wg_event event;
+    int rekey = tsc_wg_peer_established(to, to_peer);
+    CHECK(tsc_wg_start(from, from_peer, initiation, TSC_WG_HYBRID_INITIATION_SIZE - 1,
+                       &length) == TSC_ERR_SPACE);
+    CHECK(tsc_wg_start(from, from_peer, initiation, sizeof(initiation), &length) == TSC_OK);
+    CHECK(length == TSC_WG_HYBRID_INITIATION_SIZE && initiation[0] == 1);
+    CHECK(receive_rejected(to, initiation, length, TSC_WG_HYBRID_RESPONSE_SIZE - 1) == TSC_ERR_SPACE);
+    CHECK(tsc_wg_receive(to, initiation, length, response, sizeof(response), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_TX, to_peer, TSC_WG_HYBRID_RESPONSE_SIZE, rekey);
+    CHECK(response[0] == 2 && response[3] == initiation[3]); /* Retry flag. */
+    CHECK(tsc_wg_receive(from, response, event.length, confirmation,
+                         sizeof(confirmation), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_TX, from_peer, TSC_WG_OVERHEAD, 1);
+    CHECK(tsc_wg_receive(to, confirmation, event.length, output, sizeof(output), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_KEEPALIVE, to_peer, 0, 1);
+    CHECK(from->peers[from_peer].curr_keypair.hybrid);
+    CHECK(to->peers[to_peer].curr_keypair.hybrid);
+    CHECK(tsc_wg_encrypt(from, from_peer, "pq-out", 6, confirmation, sizeof(confirmation), &length) == TSC_OK);
+    CHECK(tsc_wg_receive(to, confirmation, length, output, sizeof(output), &event) == TSC_OK);
+    CHECK(event.kind == TSC_WG_EVENT_RX && memcmp(output, "pq-out", 6) == 0);
+    CHECK(tsc_wg_encrypt(to, to_peer, "pq-back", 7, confirmation, sizeof(confirmation), &length) == TSC_OK);
+    CHECK(tsc_wg_receive(from, confirmation, length, output, sizeof(output), &event) == TSC_OK);
+    CHECK(event.kind == TSC_WG_EVENT_RX && memcmp(output, "pq-back", 7) == 0);
+}
+
+static void sha256_is(const void *data, size_t length, const char *hex)
+{
+    uint8_t digest[32];
+    char text[65];
+    size_t i;
+    CHECK(tsc_crypto_sha256(data, length, digest) == TSC_OK);
+    for (i = 0; i < 32; ++i) snprintf(text + 2 * i, 3, "%02x", digest[i]);
+    CHECK(strcmp(text, hex) == 0);
+}
+
+static void test_hybrid_kem(void)
+{
+    /* SHA-256 of the outputs for these inputs. Go's crypto/mlkem derives the
+     * same encapsulation key from this seed and decapsulates this ciphertext
+     * to the same secret. */
+    static const char expected_key[] =
+        "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9";
+    static const char expected_ciphertext[] =
+        "1f16e217ad23771f7f72522c602dcf10cd1e2eea2648e72d29c1255a3949c33e";
+    static const char expected_secret[] =
+        "f50c6085b3d806632f4f3addd24cccc3245e0090ac6c39b017bb131ac34eda81";
+    uint8_t seed[64], coins[32], key[TSC_WGI_KEM_PUBLIC_LEN];
+    uint8_t ciphertext[TSC_WGI_KEM_CIPHERTEXT_LEN], sent[32], received[32];
+    size_t i;
+    for (i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)i;
+    for (i = 0; i < sizeof(coins); ++i) coins[i] = (uint8_t)(0x80 + i);
+    CHECK(tsc_wgi_kem_public(key, seed));
+    sha256_is(key, sizeof(key), expected_key);
+    CHECK(tsc_wgi_kem_check(key));
+    CHECK(tsc_wgi_kem_encapsulate(ciphertext, sent, key, coins));
+    sha256_is(ciphertext, sizeof(ciphertext), expected_ciphertext);
+    sha256_is(sent, sizeof(sent), expected_secret);
+    CHECK(tsc_wgi_kem_decapsulate(received, ciphertext, seed));
+    CHECK(memcmp(sent, received, sizeof(sent)) == 0);
+    /* Implicit rejection: a changed ciphertext yields an unrelated secret. */
+    ciphertext[100] ^= 1;
+    CHECK(tsc_wgi_kem_decapsulate(received, ciphertext, seed));
+    CHECK(memcmp(sent, received, sizeof(sent)) != 0);
+    /* FIPS 203 input check: coefficients must be reduced modulo q = 3329. */
+    key[0] = 0xff;
+    key[1] |= 0x0f;
+    CHECK(!tsc_wgi_kem_check(key));
+}
+
+static void test_hybrid_handshake(void)
+{
+    fixture f;
+    uint8_t psk[32];
+    hybrid_fixture(&f, true, true);
+    hybrid_establish(&f.a, A_PEER, &f.b, B_PEER);
+    fixture_destroy(&f);
+    hybrid_fixture(&f, true, true);
+    hybrid_establish(&f.b, B_PEER, &f.a, A_PEER);
+    /* A rekey starts another hybrid handshake on an established session. */
+    advance(&f, 1000);
+    hybrid_establish(&f.a, A_PEER, &f.b, B_PEER);
+    fixture_destroy(&f);
+    /* The preshared key is mixed in after both key exchanges. */
+    memset(psk, 0x42, sizeof(psk));
+    fixture_init(&f);
+    CHECK(tsc_wg_peer_set(&f.a, A_PEER, f.b.public_key, psk) == TSC_OK);
+    CHECK(tsc_wg_peer_set(&f.b, B_PEER, f.a.public_key, psk) == TSC_OK);
+    CHECK(tsc_wg_peer_set_hybrid(&f.a, A_PEER, true) == TSC_OK);
+    CHECK(tsc_wg_peer_set_hybrid(&f.b, B_PEER, true) == TSC_OK);
+    hybrid_establish(&f.a, A_PEER, &f.b, B_PEER);
+    fixture_destroy(&f);
+    fixture_init(&f);
+    CHECK(tsc_wg_peer_set_hybrid(&f.a, 3, true) == TSC_ERR_ARGUMENT);
+    CHECK(tsc_wg_peer_set_hybrid(NULL, A_PEER, true) == TSC_ERR_ARGUMENT);
+    fixture_destroy(&f);
+}
+
+static void test_hybrid_mismatch(void)
+{
+    fixture f;
+    uint8_t packet[PACKET_CAPACITY], output[PACKET_CAPACITY];
+    size_t written;
+    /* As in wireguard-go, neither kind of handshake falls back to the other. */
+    hybrid_fixture(&f, true, false);
+    CHECK(tsc_wg_start(&f.a, A_PEER, packet, sizeof(packet), &written) == TSC_OK);
+    CHECK(written == TSC_WG_HYBRID_INITIATION_SIZE);
+    CHECK(receive_rejected(&f.b, packet, written, sizeof(output)) == TSC_WG_ERR_AUTH);
+    CHECK(tsc_wg_start(&f.b, B_PEER, packet, sizeof(packet), &written) == TSC_OK);
+    CHECK(written == TSC_WG_INITIATION_SIZE);
+    CHECK(receive_rejected(&f.a, packet, written, sizeof(output)) == TSC_WG_ERR_AUTH);
+    CHECK(!tsc_wg_peer_established(&f.a, A_PEER) && !tsc_wg_peer_established(&f.b, B_PEER));
+    /* Once both ends agree, the next handshake succeeds. */
+    advance(&f, f.a_peers[A_PEER].retry_interval_ms);
+    CHECK(tsc_wg_peer_set_hybrid(&f.b, B_PEER, true) == TSC_OK);
+    hybrid_establish(&f.a, A_PEER, &f.b, B_PEER);
+    fixture_destroy(&f);
+}
+
+static void test_hybrid_retry(void)
+{
+    fixture f;
+    uint8_t packet[PACKET_CAPACITY], response[PACKET_CAPACITY], output[PACKET_CAPACITY];
+    size_t written;
+    tsc_wg_event event;
+    hybrid_fixture(&f, true, true);
+    CHECK(tsc_wg_start(&f.a, A_PEER, packet, sizeof(packet), &written) == TSC_OK);
+    CHECK(packet[3] == 0); /* Lost on the way. */
+    advance(&f, f.a_peers[A_PEER].retry_interval_ms);
+    CHECK(tsc_wg_tick(&f.a, A_PEER, packet, sizeof(packet), &written) == TSC_OK);
+    CHECK(written == TSC_WG_HYBRID_INITIATION_SIZE && packet[0] == 1 && packet[3] == 0x80);
+    /* MAC1 covers the flag, and the response echoes it as wireguard-go does. */
+    packet[3] = 0;
+    CHECK(receive_rejected(&f.b, packet, written, sizeof(output)) == TSC_WG_ERR_AUTH);
+    packet[3] = 0x80;
+    CHECK(tsc_wg_receive(&f.b, packet, written, response, sizeof(response), &event) == TSC_OK);
+    CHECK(event.length == TSC_WG_HYBRID_RESPONSE_SIZE && response[0] == 2 && response[3] == 0x80);
+    CHECK(tsc_wg_receive(&f.a, response, event.length, output, sizeof(output), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_TX, A_PEER, TSC_WG_OVERHEAD, 1);
+    /* Only handshakes carry the flag; it never marks transport data. */
+    CHECK(output[3] == 0);
+    output[3] = 0x80;
+    CHECK(receive_rejected(&f.b, output, event.length, sizeof(response)) == TSC_ERR_PROTOCOL);
+    output[3] = 0;
+    CHECK(tsc_wg_receive(&f.b, output, event.length, response, sizeof(response), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_KEEPALIVE, B_PEER, 0, 1);
+    fixture_destroy(&f);
+}
+
+static void test_hybrid_authentication(void)
+{
+    fixture f;
+    uint8_t initiation[PACKET_CAPACITY], response[PACKET_CAPACITY];
+    uint8_t changed[PACKET_CAPACITY], output[PACKET_CAPACITY];
+    size_t written, response_length, i;
+    tsc_wg_event event;
+    hybrid_fixture(&f, true, true);
+    CHECK(tsc_wg_start(&f.a, A_PEER, initiation, sizeof(initiation), &written) == TSC_OK);
+    /* Every byte of the ephemeral key, ML-KEM key, static key and timestamp. */
+    for (i = 8; i < written - 32; ++i) {
+        memcpy(changed, initiation, written);
+        changed[i] ^= 0x01;
+        replace_mac1(&f.b, changed, written);
+        CHECK(receive_rejected(&f.b, changed, written, sizeof(output)) == TSC_WG_ERR_AUTH);
+    }
+    for (i = 0; i < written; ++i) receive_rejected(&f.b, initiation, i, sizeof(output));
+    CHECK(tsc_wg_receive(&f.b, initiation, written, response, sizeof(response), &event) == TSC_OK);
+    response_length = event.length;
+    /* Every byte of the ephemeral key, ML-KEM ciphertext and empty payload. */
+    for (i = 12; i < response_length - 32; ++i) {
+        memcpy(changed, response, response_length);
+        changed[i] ^= 0x01;
+        replace_mac1(&f.a, changed, response_length);
+        CHECK(receive_rejected(&f.a, changed, response_length, sizeof(output)) == TSC_WG_ERR_AUTH);
+        CHECK(!tsc_wg_peer_established(&f.a, A_PEER));
+    }
+    CHECK(tsc_wg_receive(&f.a, response, response_length, output, sizeof(output), &event) == TSC_OK);
+    check_event(&event, TSC_WG_EVENT_TX, A_PEER, TSC_WG_OVERHEAD, 1);
+    fixture_destroy(&f);
+}
+#else
+static void test_hybrid_disabled(void)
+{
+    fixture f;
+    uint8_t packet[TSC_WG_HYBRID_INITIATION_SIZE] = { 1 };
+    fixture_init(&f);
+    CHECK(tsc_wg_peer_set_hybrid(&f.a, A_PEER, true) == TSC_ERR_UNSUPPORTED);
+    CHECK(tsc_wg_peer_set_hybrid(&f.a, A_PEER, false) == TSC_OK);
+    CHECK(receive_rejected(&f.b, packet, sizeof(packet), PACKET_CAPACITY) == TSC_ERR_PROTOCOL);
+    fixture_destroy(&f);
+}
+#endif
+
 int main(void)
 {
     test_argument_bounds();
@@ -769,6 +978,15 @@ int main(void)
     test_rekey_and_expiry();
     test_timers();
     test_data_liveness_timers();
+#if TSC_ENABLE_HYBRID
+    test_hybrid_kem();
+    test_hybrid_handshake();
+    test_hybrid_mismatch();
+    test_hybrid_retry();
+    test_hybrid_authentication();
+#else
+    test_hybrid_disabled();
+#endif
     printf("WireGuard tests passed; device = %zu bytes, peer = %zu bytes\n",
             sizeof(tsc_wg), sizeof(tsc_wg_peer));
     return 0;

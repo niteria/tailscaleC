@@ -16,7 +16,7 @@ def main():
     parser.add_argument("--sanitizers", action="store_true")
     args = parser.parse_args()
     for name, header, enabled in (
-        ("default", root / "config.h", {"stun", "client", "udp", "tcp", "disco", "derp"}),
+        ("default", root / "config.h", {"stun", "client", "udp", "tcp", "disco", "derp", "hybrid"}),
         ("client_lan", root / "profiles/client_lan.h", {"client", "udp", "disco"}),
         ("embedded_udp", root / "profiles/embedded_udp.h", {"client", "udp", "disco"}),
         ("client_plain", root / "profiles/client_plain.h", {"client", "udp"}),
@@ -37,7 +37,8 @@ def main():
                     if len(line.split()) == 3}
         for module, prefix in (("stun", "tsc_stun_"), ("client", "tsc_client_"),
                                ("udp", "tsc_udp_"), ("tcp", "tsc_tcp_"),
-                               ("disco", "tsc_disco_"), ("derp", "tsc_derp_")):
+                               ("disco", "tsc_disco_"), ("derp", "tsc_derp_"),
+                               ("hybrid", "tsc_mlkem768_")):
             present = any(symbol.startswith(prefix) for symbol in exported)
             if present != (module in enabled):
                 raise SystemExit(f"Unexpected {module} symbols in {name} configuration")

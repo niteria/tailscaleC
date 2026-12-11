@@ -4,8 +4,8 @@ An embeddable C11 Tailscale protocol library for Linux/POSIX and ESP32/ESP-IDF.
 Your program owns its identity, network connection and event loop. There is no
 Go runtime, separate `tailscaled` process, TUN device or root requirement.
 
-The library implements authenticated coordination, WireGuard transport,
-application UDP, optional application TCP, peer discovery, STUN and a DERP
+The library implements authenticated coordination, WireGuard transport
+(including Tailscale's hybrid post-quantum handshake), application UDP, optional application TCP, peer discovery, STUN and a DERP
 protocol engine. Compile-time switches remove optional modules, and explicit
 capacities bound protocol storage. This is a new implementation with substantial
 automated testing, not an independently audited replacement for the full
@@ -49,7 +49,7 @@ application advertises an underlying UDP endpoint reachable by its peers.
 
 | Profile | Included functionality |
 | --- | --- |
-| [`profiles/full.h`](profiles/full.h) | Client, application UDP/TCP, TLS, DISCO, DERP, STUN, outer IPv6 |
+| [`profiles/full.h`](profiles/full.h) | Client, application UDP/TCP, TLS, DISCO, DERP, STUN, outer IPv6, hybrid post-quantum handshakes |
 | [`profiles/client_lan.h`](profiles/client_lan.h) | Client, application UDP, TLS, DISCO, direct IPv4 paths |
 | [`profiles/embedded_udp.h`](profiles/embedded_udp.h) | LAN UDP client with 2 peers, smaller policy/map bounds and no application TCP |
 | [`profiles/openbeken.h`](profiles/openbeken.h) | IPv4 native-stack port: streamed dynamic peer directory, bounded authenticated-session cache, compact endpoint storage |
@@ -254,6 +254,35 @@ malformed outer packets, map refresh, and identity restoration across two
 emulated NVS boots. QEMU does not establish physical-board, Wi-Fi or hardware
 entropy behavior.
 
+## Post-quantum WireGuard handshakes
+
+`TSC_ENABLE_HYBRID` adds Tailscale's hybrid post-quantum WireGuard handshake,
+`Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`, introduced in Tailscale
+v1.106.3. Each handshake also exchanges an ephemeral ML-KEM-768 key, and both
+the X25519 and ML-KEM shared secrets key the session. A recorded session then
+stays confidential even if X25519 is broken later, for example by a quantum
+computer. Peer authentication is still X25519.
+
+With the switch set, the node advertises capability version 152 and, like
+Tailscale's clients, uses the hybrid handshake with each peer whose map entry
+has `Cap` 152 or later, unless the coordinator grants that peer
+`https://tailscale.com/cap/disable-hybrid-handshakes`. Older peers keep the
+classic handshake. The two kinds never fall back to each other, so a downgrade
+cannot be forced. `tsc_wg_keypair.hybrid` reports the kind of each session.
+
+Hybrid messages are 1348 and 1196 bytes instead of 148 and 92, so the switch
+needs `TSC_MAX_DATAGRAM_SIZE` of at least 1348. ML-KEM-768 is the portable C
+code of [mlkem-native](third_party/mlkem-native/README.tailscalec.md). It
+adds about 11 KiB of code and 1.2 KiB to the WireGuard device, and each
+handshake step allocates 12–18 KiB of heap temporaries while it runs. On an
+ESP32-S3, ML-KEM adds roughly 5–13 ms per handshake step.
+
+The full profile and the default `config.h` enable it; the smaller profiles do
+not. Headscale before 0.29.8 gives every peer the capability version of the
+node that receives the map. A node announcing 152 then expects hybrid
+handshakes from older peers, which fails for Tailscale's own v1.106 clients
+too. Use Headscale 0.29.8 or later with hybrid-capable clients.
+
 ## Memory and supported scope
 
 Packet engines use caller-owned, bounded state. For example, the underlying
@@ -312,7 +341,8 @@ CTest covers protocol vectors, malformed inputs, capacity limits, replay and
 authentication rejection, policy enforcement and transport behavior. TCP tests
 include bidirectional transfers with packet loss, duplication, reordering and
 backpressure. Separate Go fixtures compare WireGuard, DISCO and DERP against
-upstream implementations. The Headscale lab runs an isolated, pinned Headscale
+upstream implementations, and hybrid handshakes against Tailscale's
+wireguard-go. The Headscale lab runs an isolated, pinned Headscale
 server and upstream Tailscale peer; it uses no SaaS account or existing host
 tailnet. Network labs require Docker and image downloads; the default CTest
 suite does not. The `control_live` test is skipped unless its lab configuration

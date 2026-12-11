@@ -129,13 +129,18 @@ struct tsc_wg_keypair *tsc_wgi_get_peer_keypair_for_idx(struct tsc_wg_peer *peer
 bool tsc_wgi_check_replay(struct tsc_wg_keypair *keypair, uint64_t seq);
 
 uint8_t tsc_wgi_get_message_type(const uint8_t *data, size_t len);
+size_t tsc_wgi_initiation_size(bool hybrid);
+size_t tsc_wgi_response_size(bool hybrid);
 
-struct tsc_wg_peer *tsc_wgi_process_initiation_message(struct tsc_wg *device, struct message_handshake_initiation *msg);
-bool tsc_wgi_process_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_response *src);
+/* Handshake messages are processed in place; hybrid ones are recognised by
+ * their length, which tsc_wgi_get_message_type has already validated. */
+struct tsc_wg_peer *tsc_wgi_process_initiation_message(struct tsc_wg *device, const uint8_t *msg, size_t length);
+bool tsc_wgi_process_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, const uint8_t *src, size_t length);
 bool tsc_wgi_process_cookie_message(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_cookie_reply *src);
 
-bool tsc_wgi_create_handshake_initiation(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_initiation *dst);
-bool tsc_wgi_create_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, struct message_handshake_response *dst);
+/* dst needs tsc_wgi_initiation_size/tsc_wgi_response_size(hybrid) bytes. */
+bool tsc_wgi_create_handshake_initiation(struct tsc_wg *device, struct tsc_wg_peer *peer, uint8_t *dst, size_t *length, bool retry);
+bool tsc_wgi_create_handshake_response(struct tsc_wg *device, struct tsc_wg_peer *peer, uint8_t *dst, size_t *length);
 void tsc_wgi_create_cookie_reply(struct tsc_wg *device, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length);
 
 

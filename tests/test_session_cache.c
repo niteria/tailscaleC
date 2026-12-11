@@ -6,7 +6,12 @@
 #undef main
 #include "blake2s.h"
 
-static uint8_t captured[TSC_WG_INITIATION_SIZE];
+#if TSC_ENABLE_HYBRID
+#define INITIATION_SIZE TSC_WG_HYBRID_INITIATION_SIZE
+#else
+#define INITIATION_SIZE TSC_WG_INITIATION_SIZE
+#endif
+static uint8_t captured[INITIATION_SIZE];
 static int have_capture;
 
 static int capture_send(void *user, const tsc_endpoint *to, const void *packet, size_t length)
@@ -90,7 +95,7 @@ int main(void)
         for (unsigned j = 0; j < TEST_NODES; ++j) {
             if (j == i || (i && j)) continue;
             tsc_control_peer *p = &a->map.peers[a->map.peer_count++];
-            p->id = j + 1; p->has_ipv4 = 1;
+            p->id = j + 1; p->has_ipv4 = 1; p->hybrid = TSC_ENABLE_HYBRID;
             memcpy(p->ipv4, a->map.ipv4, 4); p->ipv4[3] = (uint8_t)(j + 1);
             CHECK(tsc_crypto_x25519_public(p->public_key, identities[j].node_private) == TSC_OK);
             CHECK(tsc_crypto_x25519_public(p->disco_key, identities[j].disco_private) == TSC_OK);
@@ -118,8 +123,9 @@ int main(void)
     /* Correct MAC1 and decryptable sender identity, but invalid timestamp AEAD:
      * admission must still leave both authenticated sessions untouched. */
     uint8_t forged[sizeof(captured)]; memcpy(forged, captured, sizeof(forged));
-    forged[88] ^= 1;
-    CHECK(blake2s(forged + 116, 16, clients[0].wireguard.label_mac1_key, 32, forged, 116) == 0);
+    forged[INITIATION_SIZE - 60] ^= 1;
+    CHECK(blake2s(forged + INITIATION_SIZE - 32, 16, clients[0].wireguard.label_mac1_key, 32,
+                  forged, INITIATION_SIZE - 32) == 0);
     unchanged_after_packet(forged);
     /* Replay protection follows identity, not directory or cache slot order. */
     tsc_control_peer tmp = net.nodes[0].map.peers[0];

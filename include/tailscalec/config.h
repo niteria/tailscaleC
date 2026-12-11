@@ -30,6 +30,11 @@
 #ifndef TSC_ENABLE_IPV6
 #define TSC_ENABLE_IPV6 1
 #endif
+/* Tailscale's hybrid post-quantum WireGuard handshake
+ * (Noise_IKhfs+psk2_25519+MLKEM768) with peers that support it. */
+#ifndef TSC_ENABLE_HYBRID
+#define TSC_ENABLE_HYBRID 0
+#endif
 #ifndef TSC_MAX_DATAGRAM_SIZE
 #define TSC_MAX_DATAGRAM_SIZE 1536
 #endif
@@ -140,7 +145,8 @@
     (TSC_APP_TCP != 0 && TSC_APP_TCP != 1) || \
     (TSC_ENABLE_TLS != 0 && TSC_ENABLE_TLS != 1) || \
     (TSC_ENABLE_DISCO != 0 && TSC_ENABLE_DISCO != 1) || \
-    (TSC_ENABLE_DERP != 0 && TSC_ENABLE_DERP != 1)
+    (TSC_ENABLE_DERP != 0 && TSC_ENABLE_DERP != 1) || \
+    (TSC_ENABLE_HYBRID != 0 && TSC_ENABLE_HYBRID != 1)
 #error "Feature switches must be 0 or 1"
 #endif
 #if TSC_MAX_PEERS < 1 || TSC_MAX_PEERS > 256 || \
@@ -171,6 +177,12 @@
 #endif
 #if TSC_MAX_DATAGRAM_SIZE < 64 || TSC_MAX_DATAGRAM_SIZE > 65507
 #error "TSC_MAX_DATAGRAM_SIZE must be between 64 and 65507"
+#endif
+#if TSC_ENABLE_HYBRID && !TSC_ENABLE_CLIENT
+#error "Hybrid WireGuard handshakes require the tailnet client"
+#endif
+#if TSC_ENABLE_HYBRID && TSC_MAX_DATAGRAM_SIZE < 1348
+#error "Hybrid WireGuard handshakes need 1348-byte datagrams"
 #endif
 #if TSC_ENABLE_STUN
 #if TSC_STUN_MAX_ATTEMPTS < 1 || TSC_STUN_MAX_ATTEMPTS > 10

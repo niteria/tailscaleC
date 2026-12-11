@@ -13,7 +13,9 @@ function(tsc_collect_sources output_sources output_includes)
         list(APPEND sources ${control} ${wireguard}
             "${root}/third_party/wireguard/crypto/refc/blake2s.c"
             "${root}/third_party/wireguard/crypto/refc/chacha20.c")
+        # src/wireguard/kem.c compiles ML-KEM-768 when TSC_ENABLE_HYBRID is set.
         list(APPEND includes "${root}/src/control" "${root}/src/wireguard"
+            "${root}/third_party/mlkem-native/mlkem"
             "${root}/third_party/wireguard"
             "${root}/third_party/wireguard/crypto/refc")
     endif()

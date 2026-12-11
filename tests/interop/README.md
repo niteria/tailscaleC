@@ -25,9 +25,11 @@ python3 tools/check_headscale_client.py \
   --client build-full/tailnet-udp --tcp-client build-full/tailnet-tcp
 ```
 
-Docker needs access to the pinned images. The coordinator is Headscale 0.29.5;
+Docker needs access to the pinned images. The coordinator is Headscale 0.29.8;
 the independent peer is upstream Tailscale 1.98.9, pinned by immutable image
-digest in the script. A `python:3.11-slim` container supplies ordinary UDP and
+digest in the script. `--hybrid-peer` uses Tailscale 1.106.3 instead, also
+pinned, and then requires the peer's own metrics to count completed hybrid
+post-quantum handshakes; the C client must be built with `TSC_ENABLE_HYBRID`. A `python:3.11-slim` container supplies ordinary UDP and
 TCP echo services beside the upstream peer.
 
 The script creates a private Docker bridge, disposable users, an expiring auth

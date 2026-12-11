@@ -26,9 +26,15 @@ import urllib.error
 import urllib.request
 import uuid
 
-HEADSCALE = "ghcr.io/juanfont/headscale:0.29.5"
+# 0.29.8 is the first release to report each peer's own capability version;
+# earlier ones repeat the receiving node's, so a client announcing hybrid
+# post-quantum handshakes (152) would expect them from older peers.
+HEADSCALE = "ghcr.io/juanfont/headscale:0.29.8"
 # Immutable upstream image; `tailscale version` reports 1.98.9.
 TAILSCALE = "tailscale/tailscale@sha256:f15d5d3f4a68773a853180b72496f70ba614b64de0878c43fe3da39fe0afba47"
+# Tailscale 1.106.3, the first release with hybrid post-quantum WireGuard
+# handshakes (capability version 152); used by --hybrid-peer.
+TAILSCALE_HYBRID = "tailscale/tailscale@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4"
 PYTHON = "python:3.11-slim"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,8 +54,9 @@ def output(*arguments, timeout=30):
 
 
 class Lab:
-    def __init__(self, directory):
+    def __init__(self, directory, tailscale_image=TAILSCALE):
         self.directory = Path(directory)
+        self.tailscale_image = tailscale_image
         self.prefix = "tailscalec-interop-" + uuid.uuid4().hex[:10]
         self.network = None
         self.containers = []
@@ -73,7 +80,7 @@ class Lab:
     def start(self):
         # Pull before creating any resources: a cold image download can exceed
         # normal command deadlines, and an interrupted pull must not leak labs.
-        for image in (HEADSCALE, TAILSCALE, PYTHON):
+        for image in (HEADSCALE, self.tailscale_image, PYTHON):
             if command("docker", "image", "inspect", image, check=False).returncode:
                 print("Fetching test image " + image, flush=True)
                 output("docker", "pull", image, timeout=600)
@@ -125,7 +132,7 @@ class Lab:
             "reference", "--network", self.network,
             "--tmpfs", "/var/lib/tailscale:rw,noexec,nosuid,size=32m",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m",
-            "--entrypoint", "tailscaled", TAILSCALE,
+            "--entrypoint", "tailscaled", self.tailscale_image,
             "--tun=userspace-networking", "--state=/var/lib/tailscale/state",
             "--socket=/tmp/tailscaled.sock", "--port=41641",
             "--socks5-server=0.0.0.0:1055",
@@ -173,7 +180,7 @@ class Lab:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(self.info, stream)
         version = self.tailscale("version").splitlines()[0]
-        print(f"Headscale 0.29.5 + upstream Tailscale {version} ready; "
+        print(f"Headscale 0.29.8 + upstream Tailscale {version} ready; "
               f"reference {reference_ip}", flush=True)
         return self.info
 
@@ -426,6 +433,9 @@ def main():
                         help="test TCP restart recovery and offline key expiry only")
     parser.add_argument("--hold", type=int, default=0,
                         help="prepare lab for external diagnostics for this many seconds")
+    parser.add_argument("--hybrid-peer", action="store_true",
+                        help="use Tailscale 1.106.3 as the reference peer and require "
+                             "hybrid post-quantum handshakes with it")
     parser.add_argument("--directory", type=Path,
                         help="diagnostic fixture directory (secrets are written mode 0600)")
     args = parser.parse_args()
@@ -450,7 +460,7 @@ def main():
     else:
         temporary = tempfile.TemporaryDirectory(prefix="tailscalec-client-")
         directory = Path(temporary.name)
-    lab = Lab(directory)
+    lab = Lab(directory, TAILSCALE_HYBRID if args.hybrid_peer else TAILSCALE)
     try:
         info = lab.start()
         if args.hold:
@@ -463,6 +473,8 @@ def main():
         else:
             run_client_tests(lab, args.client.resolve(), directory, info,
                              args.tcp_client.resolve() if args.tcp_client else None)
+            if args.hybrid_peer:
+                check_hybrid(lab)
     except BaseException:
         lab.diagnose()
         raise
@@ -470,6 +482,20 @@ def main():
         lab.close()
         if temporary:
             temporary.cleanup()
+
+
+def check_hybrid(lab):
+    """The reference peer's own counters show hybrid handshakes completing."""
+    counters = {}
+    for line in lab.tailscale("debug", "metrics").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and "hybrid" in fields[0] and "completed" in fields[0]:
+            counters[fields[0]] = int(float(fields[1]))
+    print("Reference hybrid handshake counters: " + ", ".join(
+        f"{name}={value}" for name, value in sorted(counters.items())), flush=True)
+    if not any(counters.values()):
+        raise AssertionError("No hybrid post-quantum handshake completed with the reference peer")
+    print("PASS hybrid post-quantum WireGuard handshakes with Tailscale 1.106.3", flush=True)
 
 
 def run_recovery_tests(lab, client, tcp_client, directory, info):

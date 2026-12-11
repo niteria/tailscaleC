@@ -2,6 +2,9 @@
 #define TSC_CONTROL_PROJECT_H
 #include "json.h"
 
+/* Peer CapMap entry by which control turns hybrid WireGuard handshakes off. */
+#define TSC_DISABLE_HYBRID_CAP "https://tailscale.com/cap/disable-hybrid-handshakes"
+
 /* Validate the entire MapResponse while retaining only consumed fields.
  * Policy values are retained verbatim except for insignificant whitespace.
  * Unknown metadata is bounded by nesting/scalar size, not total input size. */

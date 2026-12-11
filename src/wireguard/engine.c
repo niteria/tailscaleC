@@ -15,6 +15,9 @@ _Static_assert(sizeof(struct message_handshake_response) == 92,
                "WireGuard response wire size");
 _Static_assert(sizeof(struct message_cookie_reply) == 64,
                "WireGuard cookie wire size");
+_Static_assert(TSC_WG_HYBRID_INITIATION_SIZE == 148 + TSC_WGI_KEM_PUBLIC_LEN + 16 &&
+               TSC_WG_HYBRID_RESPONSE_SIZE == 92 + TSC_WGI_KEM_CIPHERTEXT_LEN + 16,
+               "Hybrid WireGuard wire sizes");
 
 uint64_t tsc_wgi_sys_now(tsc_wg *device) {
     return device->hooks.monotonic_ms(device->hooks.user);
@@ -129,6 +132,14 @@ int tsc_wg_peer_remove(tsc_wg *device, size_t slot) {
     return TSC_OK;
 }
 
+int tsc_wg_peer_set_hybrid(tsc_wg *device, size_t slot, bool hybrid) {
+    tsc_wg_peer *peer = valid_peer(device, slot);
+    if (!peer) return TSC_ERR_ARGUMENT;
+    if (hybrid && !TSC_ENABLE_HYBRID) return TSC_ERR_UNSUPPORTED;
+    peer->hybrid = hybrid;
+    return TSC_OK;
+}
+
 int tsc_wg_peer_established(const tsc_wg *device, size_t slot) {
     const tsc_wg_peer *peer;
     uint64_t now;
@@ -142,34 +153,36 @@ int tsc_wg_peer_established(const tsc_wg *device, size_t slot) {
 
 static int initiate(tsc_wg *device, tsc_wg_peer *peer, void *output,
         size_t capacity, size_t *written) {
-    struct message_handshake_initiation message;
+    uint8_t *message = output;
+    size_t length = 0;
     uint64_t now = tsc_wgi_sys_now(device);
+    /* An unanswered initiation is being repeated. */
+    bool retry = peer->handshake.valid && peer->handshake.initiator;
     int result = TSC_OK;
     if (peer->initiation_sent && now - peer->last_initiation_tx <
         (peer->retry_interval_ms ? peer->retry_interval_ms : TSC_WG_RETRY_MS))
         return TSC_AGAIN;
-    if (capacity < sizeof(message)) return TSC_ERR_SPACE;
+    if (capacity < tsc_wgi_initiation_size(peer->hybrid)) return TSC_ERR_SPACE;
     device->random_failed = device->timestamp_failed = false;
-    if (!tsc_wgi_create_handshake_initiation(device, peer, &message))
+    if (!tsc_wgi_create_handshake_initiation(device, peer, message, &length, retry))
         result = TSC_WG_ERR_AUTH;
     if (device->random_failed) result = TSC_WG_ERR_RANDOM;
     if (device->timestamp_failed) result = TSC_ERR_IO;
     if (result == TSC_OK) {
-        memcpy(output, &message, sizeof(message));
-        *written = sizeof(message);
+        *written = length;
         peer->last_initiation_tx = now;
         peer->initiation_sent = true;
         /* The uniformly random, per-device-unique handshake sender index is
          * also fresh entropy for protocol retry jitter; no extra RNG call. */
         peer->retry_interval_ms = (uint16_t)(TSC_WG_RETRY_MS +
-            U8TO32_LITTLE(message.sender) % 334u);
+            U8TO32_LITTLE(message + 4) % 334u);
         peer->send_handshake = false;
         peer->handshake_mac1_valid = true;
-        memcpy(peer->handshake_mac1, message.mac1, 16);
+        memcpy(peer->handshake_mac1, message + length - 32, 16);
     } else {
         tsc_crypto_zero(&peer->handshake, sizeof(peer->handshake));
+        tsc_crypto_zero(output, tsc_wgi_initiation_size(peer->hybrid));
     }
-    tsc_crypto_zero(&message, sizeof(message));
     return result;
 }
 
@@ -300,42 +313,39 @@ int tsc_wg_receive(tsc_wg *device, const void *packet, size_t length,
     if (length > 65507) return TSC_ERR_PROTOCOL;
     type = tsc_wgi_get_message_type(bytes, length);
     if (type == MESSAGE_HANDSHAKE_INITIATION) {
-        struct message_handshake_initiation initiation;
-        struct message_handshake_response response;
-        if (capacity < sizeof(response)) return TSC_ERR_SPACE;
+        uint8_t *response = output;
+        size_t response_length = 0;
+        bool hybrid = length != tsc_wgi_initiation_size(false);
+        if (capacity < tsc_wgi_response_size(hybrid)) return TSC_ERR_SPACE;
         if (!tsc_wgi_check_mac1(device, bytes, length - 32, bytes + length - 32))
             return TSC_WG_ERR_AUTH;
-        memcpy(&initiation, bytes, sizeof(initiation));
-        peer = tsc_wgi_process_initiation_message(device, &initiation);
+        peer = tsc_wgi_process_initiation_message(device, bytes, length);
         if (!peer) return TSC_WG_ERR_AUTH;
         device->random_failed = false;
-        if (!tsc_wgi_create_handshake_response(device, peer, &response) || device->random_failed) {
+        if (!tsc_wgi_create_handshake_response(device, peer, response, &response_length) ||
+            device->random_failed) {
             tsc_crypto_zero(&peer->handshake, sizeof(peer->handshake));
-            tsc_crypto_zero(&response, sizeof(response));
+            tsc_crypto_zero(response, tsc_wgi_response_size(hybrid));
             return device->random_failed ? TSC_WG_ERR_RANDOM : TSC_WG_ERR_AUTH;
         }
         tsc_wgi_start_session(peer, false);
         peer->active = true;
         peer->new_handshake_pending = false;
-        memcpy(peer->handshake_mac1, response.mac1, 16);
+        memcpy(peer->handshake_mac1, response + response_length - 32, 16);
         peer->handshake_mac1_valid = true;
-        memcpy(output, &response, sizeof(response));
-        tsc_crypto_zero(&response, sizeof(response));
         event->kind = TSC_WG_EVENT_TX;
-        event->length = sizeof(response);
+        event->length = response_length;
         event_peer(device, peer, event);
         return TSC_OK;
     }
     if (type == MESSAGE_HANDSHAKE_RESPONSE) {
-        struct message_handshake_response response;
         size_t written = 0;
         int result;
         if (capacity < TSC_WG_OVERHEAD) return TSC_ERR_SPACE;
         peer = tsc_wgi_peer_lookup_by_handshake(device, U8TO32_LITTLE(bytes + 8));
         if (!peer || !tsc_wgi_check_mac1(device, bytes, length - 32, bytes + length - 32))
             return TSC_WG_ERR_AUTH;
-        memcpy(&response, bytes, sizeof(response));
-        if (!tsc_wgi_process_handshake_response(device, peer, &response)) return TSC_WG_ERR_AUTH;
+        if (!tsc_wgi_process_handshake_response(device, peer, bytes, length)) return TSC_WG_ERR_AUTH;
         tsc_wgi_start_session(peer, true);
         peer->send_handshake = false;
         peer->new_handshake_pending = false;

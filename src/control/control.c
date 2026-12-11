@@ -15,7 +15,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Capability version 152 announces hybrid post-quantum WireGuard handshakes;
+ * peers then require them. Other features up to it need no client support. */
+#if TSC_ENABLE_HYBRID
+#define TSC_CONTROL_VERSION 152
+#define TSC_CONTROL_VERSION_TEXT "152"
+#else
 #define TSC_CONTROL_VERSION 131
+#define TSC_CONTROL_VERSION_TEXT "131"
+#endif
+#define TSC_HYBRID_CAPABILITY_VERSION 152
 #define REQUEST_SIZE 4096
 
 #if TSC_CONTROL_DYNAMIC_SCRATCH
@@ -450,7 +459,7 @@ static int register_node(control_impl *c) {
   c->request[0] = 0;
   char key[65];
   hexkey(c->node_public, key);
-  put(&w, "{\"Version\":131,\"NodeKey\":\"nodekey:");
+  put(&w, "{\"Version\":" TSC_CONTROL_VERSION_TEXT ",\"NodeKey\":\"nodekey:");
   put(&w, key);
   put(&w, "\",");
   if (c->config.auth_key && c->config.auth_key[0]) {
@@ -609,6 +618,21 @@ static int parse_node(control_impl *c, const char *json, size_t index,
     r = string(c, json, item, peer->name, sizeof(peer->name));
     if (r)
       return r;
+  }
+  /* Mirrors wireguard-go's peerUsesHybridHandshakes: the peer's capability
+   * version supports hybrid handshakes and control has not disabled them. */
+  if (member(c, json, index, "Cap", &item) == TSC_OK &&
+      c->tokens[item].type != TSC_JSON_NULL) {
+    r = tsc_json_int64(json, &c->tokens[item], &value);
+    if (r)
+      return TSC_ERR_PROTOCOL;
+    peer->hybrid = value >= TSC_HYBRID_CAPABILITY_VERSION;
+  }
+  if (peer->hybrid && member(c, json, index, "CapMap", &item) == TSC_OK &&
+      c->tokens[item].type == TSC_JSON_OBJECT) {
+    size_t disabled;
+    if (member(c, json, item, TSC_DISABLE_HYBRID_CAP, &disabled) == TSC_OK)
+      peer->hybrid = 0;
   }
   r = parse_addresses(c, json, index, peer);
   if (r)
@@ -1142,7 +1166,7 @@ static int build_map_request(control_impl *c, int streaming,
   c->request[0] = 0;
   char key[65];
   hexkey(c->node_public, key);
-  put(&w, "{\"Version\":131,\"NodeKey\":\"nodekey:");
+  put(&w, "{\"Version\":" TSC_CONTROL_VERSION_TEXT ",\"NodeKey\":\"nodekey:");
   put(&w, key);
   put(&w, "\",\"DiscoKey\":\"discokey:");
   hexkey(c->config.disco_public_key, key);

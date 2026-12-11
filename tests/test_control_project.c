@@ -47,6 +47,16 @@ int main(void)
     CHECK(tsc_json_project_finish(&p) == TSC_OK);
     CHECK(!strcmp(out, "{\"Node\":{\"ID\":7}}"));
 
+    /* Of a peer's capabilities only the hybrid handshake switch is retained. */
+    static const char capabilities[] =
+        "{\"Peers\":[{\"ID\":2,\"Cap\":152,\"CapMap\":{\"https://tailscale.com/cap/x\":"
+        "[{\"big\":[1,2,3]}],\"" TSC_DISABLE_HYBRID_CAP "\":null,\"y\":[]}}]}";
+    for (size_t chunk = 1; chunk <= sizeof(capabilities); ++chunk) {
+        CHECK(project(capabilities, strlen(capabilities), out, sizeof(out), chunk) == TSC_OK);
+        CHECK(!strcmp(out, "{\"Peers\":[{\"ID\":2,\"Cap\":152,\"CapMap\":{\""
+                           TSC_DISABLE_HYBRID_CAP "\":null}}]}"));
+    }
+
     const char *bad[] = {"{\"unused\":[1,]}", "{\"unused\":{\"x\":1,}}",
         "{\"unused\":01}", "{\"unused\":true false}", "{\"unused\":\"\\ud800\"}",
         "{\"unused\":\"\xc0\x80\"}", "{\"unused\":[1}", "{}{}", "{\"x\" 1}",

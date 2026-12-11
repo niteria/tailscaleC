@@ -103,6 +103,8 @@ typedef struct {
   size_t endpoint_count;
   uint16_t home_derp;
   char name[TSC_CONTROL_PEER_NAME_SIZE];
+  /* The peer expects Tailscale's hybrid post-quantum WireGuard handshake. */
+  unsigned char hybrid;
 } tsc_control_peer;
 
 typedef struct {

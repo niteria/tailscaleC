@@ -1,7 +1,7 @@
 #include "project.h"
 #include <string.h>
 
-enum { SKIP, KEEP, ROOT, NODE, PEERS, PEERS_CHANGED };
+enum { SKIP, KEEP, ROOT, NODE, PEERS, PEERS_CHANGED, CAP_MAP };
 enum { FIRST, KEY, COLON, VALUE, AFTER };
 
 static int emit(tsc_json_project *p, const char *s, size_t n)
@@ -30,9 +30,13 @@ static unsigned field_context(unsigned parent, const char *name)
     } else if (parent == NODE) {
         static const char *const names[] = {"ID", "Key", "DiscoKey", "Name",
             "Addresses", "Endpoints", "HomeDERP", "DERP", "KeyExpiry",
-            "MachineAuthorized", "Expired", "Online"};
+            "MachineAuthorized", "Expired", "Online", "Cap"};
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
             if (!strcmp(name, names[i])) return KEEP;
+        /* Only one capability matters here; other values may be large. */
+        if (!strcmp(name, "CapMap")) return CAP_MAP;
+    } else if (parent == CAP_MAP) {
+        if (!strcmp(name, TSC_DISABLE_HYBRID_CAP)) return KEEP;
     }
     return SKIP;
 }
@@ -176,7 +180,8 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
         p->started = 1;
         if (c == '{' || c == '[') {
             if (p->depth == sizeof(p->frames) / sizeof(p->frames[0])) return p->error = TSC_ERR_SPACE;
-            if ((context == ROOT || context == NODE) && c != '{') context = KEEP;
+            if ((context == ROOT || context == NODE || context == CAP_MAP) && c != '{')
+                context = KEEP;
             if ((context == PEERS || context == PEERS_CHANGED) && c != '[') context = KEEP;
             if (p->peer_depth == p->depth + 1) p->peer_start = p->used;
             if (context != SKIP && emit(p, (const char *)&input[i], 1)) return p->error;

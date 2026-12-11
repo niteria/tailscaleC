@@ -1,4 +1,4 @@
-# Test-only configuration for ghcr.io/juanfont/headscale:0.29.5.
+# Test-only configuration for ghcr.io/juanfont/headscale:0.29.8.
 # Certificates and state are created by tools/check_headscale_stun.py.
 server_url: https://localhost:8080
 listen_addr: 0.0.0.0:8080

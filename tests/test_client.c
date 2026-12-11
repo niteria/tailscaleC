@@ -255,6 +255,8 @@ static void configure(void)
         memcpy(peer->ipv4, node->map.ipv4, 4);
         peer->ipv4[3] = (uint8_t)(other + 1);
         peer->has_ipv4 = 1;
+        /* Both nodes advertise hybrid post-quantum handshakes when built. */
+        peer->hybrid = TSC_ENABLE_HYBRID;
         peer->endpoint_count = 1;
         tsc_control_endpoint_store(&peer->endpoints[0], &node->outer);
         peer->endpoints[0].port = (uint16_t)(41000 + other);
@@ -312,6 +314,18 @@ int main(void)
     }
     CHECK(rc == TSC_OK);
     CHECK(received[0] == 1 && received[1] == 1);
+    CHECK(clients[0].wg_peers[0].curr_keypair.hybrid == TSC_ENABLE_HYBRID);
+    CHECK(clients[1].wg_peers[0].curr_keypair.hybrid == TSC_ENABLE_HYBRID);
+#if TSC_ENABLE_HYBRID
+    /* Map updates switch the kind of future handshakes; the session stays. */
+    net.nodes[0].map.peers[0].hybrid = 0;
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    CHECK(!clients[0].wg_peers[0].hybrid && clients[0].wg_peers[0].curr_keypair.hybrid);
+    CHECK(tsc_wg_peer_established(&clients[0].wireguard, 0));
+    net.nodes[0].map.peers[0].hybrid = 1;
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    CHECK(clients[0].wg_peers[0].hybrid);
+#endif
     {
         uint8_t old_sending_key[32];
         unsigned count = received[0];
@@ -336,6 +350,7 @@ int main(void)
         CHECK(tsc_wg_peer_established(&clients[1].wireguard, 0));
         CHECK(memcmp(old_sending_key,
                        clients[0].wg_peers[0].curr_keypair.sending_key, 32) != 0);
+        CHECK(clients[1].wg_peers[0].curr_keypair.hybrid == TSC_ENABLE_HYBRID);
         CHECK(received[0] == count && received[1] == count);
         CHECK(tsc_udp_send(&sockets[0], &destination, payload,
                              sizeof(payload) - 1) == TSC_OK);

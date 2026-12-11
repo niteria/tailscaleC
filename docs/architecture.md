@@ -32,7 +32,7 @@ the latter does not open an operating-system socket.
 | --- | --- |
 | `client.h`, `src/client.c` | Caller-owned client, peer table, WireGuard/discovery integration, IPv4 source ownership, local delivery, policy and bounded reply-flow tracking |
 | `control.h`, `src/control/` | Server key discovery, Noise/TS2021, sequential HTTP/2, registration, bounded JSON map parsing, peer/policy updates |
-| `wireguard.h`, `src/wireguard/` | Allocation-free packet engine: handshake, session keys, cookie replies, replay protection, rekey/keepalive timers |
+| `wireguard.h`, `src/wireguard/` | Packet engine: handshake, session keys, cookie replies, replay protection, rekey/keepalive timers; optional hybrid post-quantum handshake with ML-KEM-768 |
 | `packet.h`, `src/packet.c` | IPv4/UDP framing, lengths and checksums |
 | `policy.h`, `src/policy.c` | Fixed-capacity packet-filter rules; malformed, unsupported or oversized rules fail closed |
 | `disco.h`, `src/discovery/` | Authenticated DISCO messages, bounded probes/candidates, direct-path validation and relay message hooks |
@@ -131,8 +131,13 @@ The principal storage controls are:
 | `TSC_DERP_MAX_FRAME_SIZE`, `TSC_DERP_MAX_HTTP_HEADER` | DERP receive/transmit storage |
 | `TSC_MAX_TCP_CONNECTIONS`, `TSC_MAX_TCP_LISTENERS`, `TSC_TCP_SEND_BUFFER`, `TSC_TCP_RECEIVE_BUFFER` | TCP handles, fixed arena/pools, receive rings and queued payload |
 | `TSC_TCP_MSS` | TCP segment payload, default 536; can increase to tunnel MTU minus 40 with sufficient send/receive buffers |
+| `TSC_ENABLE_HYBRID` | 1.2 KiB in the WireGuard device and 96 bytes per peer, about 11 KiB of code, and 12–18 KiB of heap temporaries during each hybrid handshake step; needs 1348-byte datagrams |
 
-The packet engines do not allocate an unbounded heap or queue. Control allocates
+The packet engines do not allocate an unbounded heap or queue. Hybrid
+handshakes are the exception within WireGuard: ML-KEM's large temporaries and
+the rebuilt decapsulation key come from `malloc` for the duration of one
+handshake step, keeping them off small task stacks; a failed allocation fails
+that handshake attempt. Control allocates
 one fixed-size context containing current/staging maps, request/response buffers,
 JSON tokens and fixed Noise/HTTP2 state. `tsc_control_memory_size()` reports that
 context size; add `sizeof(tsc_client)`, owned socket/DERP/TCP objects, TCP private

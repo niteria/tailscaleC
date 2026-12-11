@@ -207,6 +207,15 @@ static const tsc_control_peer *mapped_key(const tsc_client *client, const uint8_
     return NULL;
 }
 
+/* Installs a mapped peer's key and handshake kind into a WireGuard slot. */
+static int set_wg_peer(tsc_client *client, size_t slot, const tsc_control_peer *peer)
+{
+    int rc = tsc_wg_peer_set(&client->wireguard, slot, peer->public_key, NULL);
+    if (rc != TSC_OK) return rc;
+    return tsc_wg_peer_set_hybrid(&client->wireguard, slot,
+                                  TSC_ENABLE_HYBRID && peer->hybrid);
+}
+
 static void fill_peer(tsc_client_peer *target, const tsc_control_peer *source)
 {
     target->active = 1;
@@ -278,7 +287,7 @@ static int stage_peer(tsc_client *c, const tsc_control_peer *p, int initiate)
     slot = PROBATION_SLOT;
     clear_slot(c, slot, 0);
     ++c->probe_generation;
-    int r = tsc_wg_peer_set(&c->wireguard, slot, p->public_key, NULL);
+    int r = set_wg_peer(c, slot, p);
     if (r) return r;
     fill_peer(&c->peers[slot], p);
     c->peers[slot].initiate_pending = (unsigned)initiate;
@@ -460,6 +469,9 @@ static int install_map(tsc_client *client)
         const tsc_control_peer *peer = mapped_key(client, client->peers[i].public_key);
         if (memcmp(client->peers[i].ipv4, peer->ipv4, 4))
             forget_peer_flows(client, client->peers[i].ipv4);
+        rc = tsc_wg_peer_set_hybrid(&client->wireguard, i,
+                                    TSC_ENABLE_HYBRID && peer->hybrid);
+        if (rc) return rc;
         fill_peer(&client->peers[i], peer);
 #if TSC_ENABLE_DISCO
         if (i != PROBATION_SLOT) (void)cache_disco(client, peer);
@@ -473,7 +485,7 @@ static int install_map(tsc_client *client)
             for (slot = 0; slot < TSC_CLIENT_PEER_SLOTS; ++slot)
                 if (!client->peers[slot].active && !retained[slot]) break;
         if (slot == TSC_CLIENT_PEER_SLOTS) return TSC_ERR_SPACE;
-        rc = tsc_wg_peer_set(&client->wireguard, slot, peer->public_key, NULL);
+        rc = set_wg_peer(client, slot, peer);
         if (rc != TSC_OK) return rc;
         if (!client->peers[slot].active || !client->wg_peers[slot].active)
             client->peers[slot].initiate_pending = 1;

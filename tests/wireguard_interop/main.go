@@ -143,7 +143,7 @@ func runCase(peerPath string, cInitiates, usePSK bool) error {
 	if cInitiates {
 		initiate = 1
 	}
-	if _, err := fmt.Fprintf(stdin, "%s %s %x %d\n", goPort, hex.EncodeToString(publicKey), psk, initiate); err != nil {
+	if _, err := fmt.Fprintf(stdin, "%s %s %x %d 0 0\n", goPort, hex.EncodeToString(publicKey), psk, initiate); err != nil {
 		return err
 	}
 	_ = stdin.Close()

@@ -6,8 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Localhost-only helper for wireguard_interop/main.go. The fixed private key
- * is a public test fixture and must never be used outside these tests. */
+/* Localhost-only helper for wireguard_interop/main.go and, with hybrid
+ * handshakes, wireguard_hybrid_interop/main.go. The fixed private key is a
+ * public test fixture and must never be used outside these tests.
+ * Scenario 1 drops the first initiation received, so that the peer has to
+ * retry; scenario 2 expects the peer's handshakes to be refused. */
 enum { MESSAGE_COUNT = 32 };
 
 static void from_hex(const char *hex, uint8_t key[32])
@@ -77,7 +80,8 @@ int main(void)
     uint8_t packet[TSC_MAX_DATAGRAM_SIZE], output[TSC_MAX_DATAGRAM_SIZE];
     uint8_t plaintext[TSC_MAX_DATAGRAM_SIZE], expected[TSC_MAX_DATAGRAM_SIZE];
     char public_hex[65], psk_hex[65];
-    unsigned port, initiate, tx_count = 0, rx_count = 0;
+    unsigned port, initiate, hybrid, scenario, tx_count = 0, rx_count = 0;
+    unsigned initiations = 0, retried = 0, refused = 0;
     unsigned char received[MESSAGE_COUNT] = { 0 };
     uint64_t deadline;
     size_t written, length, i;
@@ -97,23 +101,41 @@ int main(void)
     for (i = 0; i < 32; ++i) printf("%02x", device.public_key[i]);
     putchar('\n');
     fflush(stdout);
-    CHECK(scanf("%u %64s %64s %u", &port, public_hex, psk_hex, &initiate) == 4);
-    CHECK(port > 0 && port <= 65535 && initiate <= 1);
+    CHECK(scanf("%u %64s %64s %u %u %u", &port, public_hex, psk_hex, &initiate,
+                &hybrid, &scenario) == 6);
+    CHECK(port > 0 && port <= 65535 && initiate <= 1 && hybrid <= 1 && scenario <= 2);
+    CHECK(!hybrid || TSC_MAX_DATAGRAM_SIZE >= TSC_WG_HYBRID_INITIATION_SIZE);
     from_hex(public_hex, public_key);
     from_hex(psk_hex, psk);
     CHECK(tsc_socket_resolve("127.0.0.1", (uint16_t)port, TSC_AF_IPV4, &remote) == TSC_OK);
     CHECK(tsc_wg_peer_set(&device, 0, public_key, psk) == TSC_OK);
+    CHECK(tsc_wg_peer_set_hybrid(&device, 0, hybrid != 0) == TSC_OK);
     if (initiate) {
         CHECK(tsc_wg_start(&device, 0, packet, sizeof(packet), &written) == TSC_OK);
         CHECK(tsc_socket_send(&socket, &remote, packet, written) == TSC_OK);
     }
-    deadline = platform.monotonic_ms(platform.user) + 10000;
+    /* A retry follows wireguard-go's 5-second rekey timeout. */
+    deadline = platform.monotonic_ms(platform.user) +
+        (scenario == 2 ? 3000 : scenario == 1 ? 12000 : 10000);
     while (rx_count < MESSAGE_COUNT || tx_count < MESSAGE_COUNT) {
         struct pollfd descriptor = { socket.fd, POLLIN, 0 };
         int rc;
+        if (scenario == 2 && platform.monotonic_ms(platform.user) >= deadline) break;
         CHECK(platform.monotonic_ms(platform.user) < deadline);
         rc = tsc_socket_receive(&socket, &from, packet, sizeof(packet), &length);
         CHECK(rc == TSC_AGAIN || rc == TSC_OK);
+        if (rc == TSC_OK && length >= 4 && packet[0] == 1) {
+            /* Tailscale flags a repeated initiation in the type field. */
+            if (packet[3] == 0x80) ++retried;
+            if (scenario == 1 && initiations++ == 0) continue;
+        }
+        if (rc == TSC_OK && scenario == 2) {
+            CHECK(tsc_endpoint_equal(&from, &remote));
+            /* The handshake kinds differ: no message may authenticate. */
+            CHECK(tsc_wg_receive(&device, packet, length, output, sizeof(output), &event) < 0);
+            ++refused;
+            continue;
+        }
         if (rc == TSC_OK) {
             CHECK(tsc_endpoint_equal(&from, &remote));
             CHECK(tsc_wg_receive(&device, packet, length, output, sizeof(output), &event) == TSC_OK);
@@ -123,6 +145,7 @@ int main(void)
                 unsigned sequence;
                 size_t expected_length;
                 CHECK(event.authenticated && event.peer_index == 0 && event.length >= 30);
+                CHECK(peers[0].curr_keypair.valid && peers[0].curr_keypair.hybrid == (hybrid != 0));
                 /* The embedding application checks allowed IPs after auth. */
                 CHECK(output[12] == 100 && output[13] == 64 && output[14] == 0 && output[15] == 2);
                 sequence = output[29];
@@ -147,6 +170,9 @@ int main(void)
             CHECK(poll(&descriptor, 1, 5) >= 0);
         }
     }
+    CHECK(scenario != 1 || (initiations >= 2 && retried >= 1));
+    CHECK(scenario != 2 || (!tsc_wg_peer_established(&device, 0) && !rx_count &&
+                            (initiate || refused)));
     tsc_wg_destroy(&device);
     tsc_socket_close(&socket);
     printf("PASS tx=%u rx=%u\n", tx_count, rx_count);

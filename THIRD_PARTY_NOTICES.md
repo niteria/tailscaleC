@@ -11,6 +11,7 @@ retains the applicable upstream license and copyright notices.
 | Noise/HTTP2 control transport adaptations | MicroLink / TailTiny | MIT; complete notices in `src/control/noise.c` and `src/control/h2.c` |
 | NaCl box implementation | MicroLink / TailTiny, with source-level primitive notices | MIT and retained source notices; `src/discovery/LICENSE.tailtiny` |
 | Optional application TCP stack | lwIP 2.2.1 | BSD-3-Clause; `src/tcp/lwip/LICENSE` and per-file notices |
+| Optional ML-KEM-768 for hybrid WireGuard handshakes | mlkem-native v2.1.0 | Apache-2.0 OR ISC OR MIT; `third_party/mlkem-native/LICENSE` and per-file notices |
 
 The selected lwIP sources are namespaced to coexist with ESP-IDF's separate
 network stack. `src/tcp/vendor.py` records the upstream revision and reproduces

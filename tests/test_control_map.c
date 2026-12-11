@@ -364,6 +364,31 @@ static void peer_directory(void) {
   reset();
 #endif
 }
+static void hybrid_peers(void) {
+  /* As wireguard-go's peerUsesHybridHandshakes: capability version 152 or
+   * later, unless control grants the disable-hybrid-handshakes capability. */
+#define CAP_PEER(rest)                                                         \
+  "{" SELF ",\"Peers\":[{\"ID\":2,\"Key\":\"nodekey:" KEY2                     \
+  "\",\"Addresses\":[\"100.64.0.20/32\"]" rest "}]}"
+  assert(TSC_CONTROL_VERSION == (TSC_ENABLE_HYBRID ? 152 : 131));
+  assert(atoi(TSC_CONTROL_VERSION_TEXT) == TSC_CONTROL_VERSION);
+  reset();
+  assert(decode(CAP_PEER("")) == TSC_OK && !c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":151")) == TSC_OK && !c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":152")) == TSC_OK && c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"CapMap\":{\"https://tailscale.com/cap/other\":"
+                         "[{\"x\":[1,2,3]}]},\"Cap\":160")) == TSC_OK &&
+         c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":152,\"CapMap\":{\"" TSC_DISABLE_HYBRID_CAP
+                         "\":null}")) == TSC_OK && !c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"CapMap\":{\"" TSC_DISABLE_HYBRID_CAP
+                         "\":[]},\"Cap\":152")) == TSC_OK && !c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":152,\"CapMap\":null")) == TSC_OK &&
+         c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":null")) == TSC_OK && !c.map.peers[0].hybrid);
+  assert(decode(CAP_PEER(",\"Cap\":\"152\"")) != TSC_OK);
+#undef CAP_PEER
+}
 int main(void) {
   valid_maps();
   fail_closed();
@@ -371,6 +396,7 @@ int main(void) {
   addresses_and_url();
   expiry_and_maintenance();
   peer_directory();
+  hybrid_peers();
   reset();
   puts("control map tests passed");
   return 0;

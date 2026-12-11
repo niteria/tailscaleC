@@ -11,6 +11,9 @@ extern "C" {
 #define TSC_WG_KEY_SIZE 32u
 #define TSC_WG_INITIATION_SIZE 148u
 #define TSC_WG_RESPONSE_SIZE 92u
+/* Hybrid messages add an encrypted ML-KEM-768 key or ciphertext. */
+#define TSC_WG_HYBRID_INITIATION_SIZE (148u + 1184u + 16u)
+#define TSC_WG_HYBRID_RESPONSE_SIZE (92u + 1088u + 16u)
 #define TSC_WG_OVERHEAD 32u
 #define TSC_WG_REPLAY_BITS 64u
 
@@ -49,6 +52,7 @@ typedef struct tsc_wg_keypair {
     uint64_t last_tx, last_rx;
     uint64_t replay_bitmap, replay_counter;
     uint32_t local_index, remote_index;
+    bool hybrid; /* Derived from a hybrid post-quantum handshake. */
 } tsc_wg_keypair;
 
 typedef struct tsc_wg_handshake {
@@ -56,11 +60,16 @@ typedef struct tsc_wg_handshake {
     uint32_t local_index, remote_index;
     uint8_t ephemeral_private[32], remote_ephemeral[32];
     uint8_t hash[32], chaining_key[32];
+    bool hybrid, retry;
+#if TSC_ENABLE_HYBRID
+    uint8_t kem_seed[64]; /* Initiator's ephemeral ML-KEM key, as d || z. */
+#endif
 } tsc_wg_handshake;
 
 struct tsc_wg;
 typedef struct tsc_wg_peer {
     bool valid, active;
+    bool hybrid; /* Use hybrid handshakes; set with tsc_wg_peer_set_hybrid. */
     uint16_t keepalive_interval;
     uint16_t retry_interval_ms;
     uint8_t public_key[32], preshared_key[32], public_key_dh[32];
@@ -87,6 +96,10 @@ typedef struct tsc_wg {
     uint64_t cookie_secret_millis;
     uint8_t label_cookie_key[32], label_mac1_key[32];
     uint8_t construction_hash[32], identifier_hash[32];
+#if TSC_ENABLE_HYBRID
+    uint8_t hybrid_construction_hash[32], hybrid_identifier_hash[32];
+    uint8_t kem_scratch[1184]; /* Peer encapsulation key or ciphertext. */
+#endif
     tsc_wg_peer *peers;
     size_t peer_capacity;
     tsc_wg_hooks hooks;
@@ -122,6 +135,11 @@ void tsc_wg_destroy(tsc_wg *device);
 int tsc_wg_peer_set(tsc_wg *device, size_t peer_index,
                     const uint8_t public_key[32], const uint8_t preshared_key[32]);
 int tsc_wg_peer_remove(tsc_wg *device, size_t peer_index);
+/* Selects Tailscale's hybrid Noise_IKhfs+psk2 handshake (X25519 plus
+ * ML-KEM-768) for future handshakes with this peer. Both ends must agree:
+ * a handshake of the other kind is rejected, as in wireguard-go. Current
+ * sessions continue until they are rekeyed. Needs TSC_ENABLE_HYBRID. */
+int tsc_wg_peer_set_hybrid(tsc_wg *device, size_t peer_index, bool hybrid);
 int tsc_wg_peer_established(const tsc_wg *device, size_t peer_index);
 
 /* These functions write one packet, or return TSC_AGAIN with *written = 0.
@@ -131,7 +149,9 @@ int tsc_wg_peer_established(const tsc_wg *device, size_t peer_index);
  * silent peer an authenticated keepalive 10s after receiving transport data.
  * Sending data without an authenticated reply for 15s starts a new handshake.
  * Stop retries after 90s without success; an explicit start restarts them.
- * Transport payloads are padded to a multiple of 16 bytes. */
+ * Transport payloads are padded to a multiple of 16 bytes. An initiation
+ * needs 148 bytes of output, or TSC_WG_HYBRID_INITIATION_SIZE for a hybrid
+ * peer. */
 int tsc_wg_start(tsc_wg *device, size_t peer_index, void *output,
                  size_t capacity, size_t *written);
 int tsc_wg_tick(tsc_wg *device, size_t peer_index, void *output,

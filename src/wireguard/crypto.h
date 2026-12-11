@@ -19,6 +19,17 @@ bool tsc_wgi_xaead_encrypt(uint8_t *dst, const uint8_t *src, size_t length,
     const uint8_t *aad, size_t aad_length, const uint8_t nonce[24], const uint8_t key[32]);
 bool tsc_wgi_xaead_decrypt(uint8_t *dst, const uint8_t *src, size_t length,
     const uint8_t *aad, size_t aad_length, const uint8_t nonce[24], const uint8_t key[32]);
+/* ML-KEM-768 (FIPS 203). Keys are generated from a 64-byte seed d || z. */
+#define TSC_WGI_KEM_PUBLIC_LEN 1184
+#define TSC_WGI_KEM_CIPHERTEXT_LEN 1088
+#if TSC_ENABLE_HYBRID
+bool tsc_wgi_kem_public(uint8_t public_key[TSC_WGI_KEM_PUBLIC_LEN], const uint8_t seed[64]);
+bool tsc_wgi_kem_check(const uint8_t public_key[TSC_WGI_KEM_PUBLIC_LEN]);
+bool tsc_wgi_kem_encapsulate(uint8_t ciphertext[TSC_WGI_KEM_CIPHERTEXT_LEN], uint8_t secret[32],
+    const uint8_t public_key[TSC_WGI_KEM_PUBLIC_LEN], const uint8_t coins[32]);
+bool tsc_wgi_kem_decapsulate(uint8_t secret[32], const uint8_t ciphertext[TSC_WGI_KEM_CIPHERTEXT_LEN],
+    const uint8_t seed[64]);
+#endif
 // Endian / unaligned helper macros
 #define U8C(v) (v##U)
 #define U32C(v) (v##U)
