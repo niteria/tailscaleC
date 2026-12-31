@@ -18,10 +18,15 @@
 #include <unistd.h>
 #endif
 
-/* Wire tests use independent processes because the bounded TCP engine permits
+/* Wire tests use independent processes because the TCP engine permits
  * one stack per process. The parent is a lossy/reordering IP link, not a TCP
  * implementation. Every packet also gets independently checked here. */
 enum { TEST_PORT = 48127, TRANSFER_SIZE = 32789 };
+#ifdef ESP_PLATFORM
+enum { GROWTH_COUNT = 8 }; /* Keep the shared test within the QEMU board's RAM. */
+#else
+enum { GROWTH_COUNT = 300 }; /* Also cross the old 8-bit backlog boundary. */
+#endif
 
 static uint16_t read16(const uint8_t *p)
 {
@@ -144,7 +149,7 @@ static tsc_tcp_config test_config(capture_io *io)
     return config;
 }
 
-static void validation_and_limits(void)
+static void validation_and_growth(void)
 {
     tsc_tcp stack = {0}, second = {0};
     capture_io io = { .random = UINT32_C(0x43e1) };
@@ -174,29 +179,31 @@ static void validation_and_limits(void)
     CHECK(tsc_tcp_close(&stack, 0) == TSC_ERR_ARGUMENT);
     CHECK(tsc_tcp_unlisten(&stack, 0) == TSC_ERR_ARGUMENT);
 
-    tsc_tcp_handle listeners[TSC_MAX_TCP_LISTENERS];
-    for (size_t i = 0; i < TSC_MAX_TCP_LISTENERS; ++i) {
+    tsc_tcp_handle listeners[GROWTH_COUNT], connections[GROWTH_COUNT];
+    for (size_t i = 0; i < GROWTH_COUNT; ++i)
         CHECK(tsc_tcp_listen(&stack, (uint16_t)(TEST_PORT + i),
-                              &listeners[i]) == TSC_OK);
-        tsc_endpoint from;
-        CHECK(tsc_tcp_accept(&stack, listeners[i], &handle, &from) == TSC_AGAIN);
-    }
-    CHECK(tsc_tcp_listen(&stack, TEST_PORT + TSC_MAX_TCP_LISTENERS,
-                          &handle) == TSC_ERR_SPACE);
-    for (size_t i = 0; i < TSC_MAX_TCP_LISTENERS; ++i)
-        CHECK(tsc_tcp_unlisten(&stack, listeners[i]) == TSC_OK);
-    CHECK(tsc_tcp_unlisten(&stack, listeners[0]) == TSC_ERR_ARGUMENT);
-    CHECK(tsc_tcp_listen(&stack, TEST_PORT, &handle) == TSC_OK);
-    CHECK(tsc_tcp_unlisten(&stack, handle) == TSC_OK);
-
-    tsc_tcp_handle connections[TSC_MAX_TCP_CONNECTIONS];
-    for (size_t i = 0; i < TSC_MAX_TCP_CONNECTIONS; ++i) {
+                             &listeners[i]) == TSC_OK);
+    CHECK(tsc_tcp_listen(&stack, TEST_PORT, &handle) == TSC_ERR_ARGUMENT);
+    CHECK(handle == 0);
+    for (size_t i = 0; i < GROWTH_COUNT; ++i)
         CHECK(tsc_tcp_connect(&stack, &remote, 0, &connections[i]) == TSC_OK);
+    for (size_t i = 0; i < GROWTH_COUNT; i += 2) {
+        CHECK(tsc_tcp_unlisten(&stack, listeners[i]) == TSC_OK);
+        CHECK(tsc_tcp_unlisten(&stack, listeners[i]) == TSC_ERR_ARGUMENT);
+        CHECK(tsc_tcp_close(&stack, connections[i]) == TSC_OK);
+        CHECK(tsc_tcp_close(&stack, connections[i]) == TSC_ERR_ARGUMENT);
+    }
+    for (size_t i = 0; i < GROWTH_COUNT; i += 2) {
+        CHECK(tsc_tcp_listen(&stack, (uint16_t)(TEST_PORT + i),
+                             &listeners[i]) == TSC_OK);
+        CHECK(tsc_tcp_connect(&stack, &remote, 0, &connections[i]) == TSC_OK);
+    }
+    for (size_t i = 0; i < GROWTH_COUNT; ++i) {
         tsc_tcp_state state = TSC_TCP_UNUSED;
+        CHECK(tsc_tcp_accept(&stack, listeners[i], &handle, NULL) == TSC_AGAIN);
         CHECK(tsc_tcp_get_state(&stack, connections[i], &state) == TSC_OK);
         CHECK(state == TSC_TCP_CONNECTING);
     }
-    CHECK(tsc_tcp_connect(&stack, &remote, 0, &handle) == TSC_ERR_SPACE);
     tsc_tcp_state state;
     uint8_t byte = 0;
     size_t length = 999;
@@ -212,19 +219,13 @@ static void validation_and_limits(void)
     CHECK(tsc_tcp_send(&stack, 0, &byte, 1, &length) == TSC_ERR_ARGUMENT);
     CHECK(tsc_tcp_receive(&stack, 0, &byte, 1, &length) == TSC_ERR_ARGUMENT);
     CHECK(tsc_tcp_shutdown(&stack, 0) == TSC_ERR_ARGUMENT);
-    for (size_t i = 0; i < TSC_MAX_TCP_CONNECTIONS; ++i) {
-        CHECK(tsc_tcp_close(&stack, connections[i]) == TSC_OK);
-        CHECK(tsc_tcp_close(&stack, connections[i]) == TSC_ERR_ARGUMENT);
-    }
-    CHECK(tsc_tcp_connect(&stack, &remote, 0, &handle) == TSC_OK);
-    CHECK(tsc_tcp_close(&stack, handle) == TSC_OK);
-
     /* Malformed input must not emit a response or consume application slots. */
     uint8_t malformed[40] = {0};
     unsigned before = io.packets;
     for (size_t n = 0; n < sizeof(malformed); ++n)
         CHECK(tsc_tcp_input(&stack, malformed, n) < TSC_OK);
     CHECK(io.packets == before);
+    /* Destroy must also release live listeners and connections. */
     tsc_tcp_destroy(&stack);
     tsc_tcp_destroy(&stack);
     tsc_tcp_destroy(NULL);
@@ -233,7 +234,7 @@ static void validation_and_limits(void)
     tsc_tcp_destroy(&stack);
     CHECK(tsc_tcp_init(&second, &config, 0) == TSC_OK);
     tsc_tcp_destroy(&second);
-    puts("TCP validation, listener/connection limits and reinitialization passed");
+    puts("TCP validation, listener/connection growth and reinitialization passed");
 }
 
 static void random_failure_and_reentry(void)
@@ -271,7 +272,6 @@ static void random_failure_and_reentry(void)
     CHECK(tsc_tcp_init(&stack, &config, 0) == TSC_OK);
     CHECK(tsc_tcp_connect(&stack, &remote, 0, &connection) == TSC_OK);
     CHECK(io.packets > 0);
-#if TSC_MAX_TCP_CONNECTIONS > 1
     unsigned before = io.packets;
     tsc_tcp_handle other;
     size_t sent = 999;
@@ -281,7 +281,6 @@ static void random_failure_and_reentry(void)
     CHECK(sent == 0);
     CHECK(tsc_tcp_shutdown(&stack, connection) == TSC_ERR_IO);
     CHECK(io.packets == before);
-#endif
     tsc_tcp_destroy(&stack);
 
     io.random_status = TSC_OK;
@@ -335,8 +334,9 @@ static void independent_wire_packet(void)
     puts("TCP independently encoded SYN/reset and checksum rejection passed");
 }
 
-static void raw_segment(tsc_tcp *stack, uint32_t sequence, uint32_t acknowledgment,
-                        uint8_t flags, const void *data, size_t length)
+static void peer_segment(tsc_tcp *stack, uint16_t port, uint32_t sequence,
+                         uint32_t acknowledgment, uint8_t flags,
+                         const void *data, size_t length)
 {
     uint8_t packet[TSC_MAX_DATAGRAM_SIZE] = {
         0x45,0,0,0,0,0,0x40,0,64,6,0,0,
@@ -344,7 +344,7 @@ static void raw_segment(tsc_tcp *stack, uint32_t sequence, uint32_t acknowledgme
     };
     CHECK(length <= sizeof(packet) - 40);
     write16(packet + 2, (uint16_t)(40 + length));
-    write16(packet + 20, 39000);
+    write16(packet + 20, port);
     write16(packet + 22, TEST_PORT);
     write32(packet + 24, sequence);
     write32(packet + 28, acknowledgment);
@@ -357,6 +357,55 @@ static void raw_segment(tsc_tcp *stack, uint32_t sequence, uint32_t acknowledgme
     write16(packet + 36, tcp_checksum(packet, 40 + length));
     CHECK(check_packet(packet, 40 + length) == length);
     CHECK(tsc_tcp_input(stack, packet, 40 + length) == TSC_OK);
+}
+
+static void raw_segment(tsc_tcp *stack, uint32_t sequence, uint32_t acknowledgment,
+                        uint8_t flags, const void *data, size_t length)
+{
+    peer_segment(stack, 39000, sequence, acknowledgment, flags, data, length);
+}
+
+static void pending_accept_growth(void)
+{
+    tsc_tcp stack = {0};
+    capture_io io = { .random = UINT32_C(0xe322) };
+    tsc_tcp_config config = test_config(&io);
+    tsc_tcp_handle listener, connection;
+    uint32_t first_ack = 0;
+    CHECK(tsc_tcp_init(&stack, &config, 0) == TSC_OK);
+    CHECK(tsc_tcp_listen(&stack, TEST_PORT, &listener) == TSC_OK);
+    for (unsigned i = 0; i < GROWTH_COUNT; ++i) {
+        uint16_t port = (uint16_t)(39000 + i);
+        peer_segment(&stack, port, 10, 0, 0x02, NULL, 0);
+        size_t header = (io.packet[0] & 15U) * 4U;
+        CHECK((io.packet[header + 13] & 0x12) == 0x12);
+        CHECK(read16(io.packet + header + 2) == port);
+        uint32_t ack = read32(io.packet + header + 4) + 1;
+        if (i == 0) first_ack = ack;
+        peer_segment(&stack, port, 11, ack, 0x10, NULL, 0);
+    }
+    /* No connection handle has been returned to the caller yet. */
+    CHECK(tsc_tcp_close(&stack, 1) == TSC_ERR_ARGUMENT);
+    /* The first PCB still holds its original callback argument after growth. */
+    raw_segment(&stack, 11, first_ack, 0x18, "x", 1);
+    for (unsigned i = 0; i < GROWTH_COUNT - 1; ++i) {
+        tsc_endpoint remote;
+        CHECK(tsc_tcp_accept(&stack, listener, &connection, &remote) == TSC_OK);
+        CHECK(remote.port == 39000 + i);
+        if (i == 0) {
+            char byte;
+            size_t length;
+            CHECK(tsc_tcp_receive(&stack, connection, &byte, 1, &length) == TSC_OK);
+            CHECK(length == 1 && byte == 'x');
+        }
+        CHECK(tsc_tcp_close(&stack, connection) == TSC_OK);
+    }
+    /* A pending connection must not leak into a later listener. */
+    CHECK(tsc_tcp_unlisten(&stack, listener) == TSC_OK);
+    CHECK(tsc_tcp_listen(&stack, TEST_PORT, &listener) == TSC_OK);
+    CHECK(tsc_tcp_accept(&stack, listener, &connection, NULL) == TSC_AGAIN);
+    tsc_tcp_destroy(&stack);
+    puts("TCP pending accept growth and callback lifetime passed");
 }
 
 static void independent_wire_exchange(int active_close)
@@ -746,9 +795,10 @@ static void exchange(int impaired)
 
 int main(void)
 {
-    validation_and_limits();
+    validation_and_growth();
     random_failure_and_reentry();
     independent_wire_packet();
+    pending_accept_growth();
     independent_wire_exchange(0);
     independent_wire_exchange(1);
 #ifndef ESP_PLATFORM

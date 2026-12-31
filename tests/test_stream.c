@@ -262,11 +262,14 @@ static identity make_identity(int expired)
     CHECK(X509_gmtime_adj(X509_getm_notAfter(result.certificate),
                            expired ? -60 : 86400) != NULL);
     CHECK(X509_set_pubkey(result.certificate, result.key) == 1);
-    name = X509_get_subject_name(result.certificate);
+    name = X509_NAME_new();
+    CHECK(name != NULL);
     CHECK(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                                      (const unsigned char *)"localhost",
                                      -1, -1, 0) == 1);
     CHECK(X509_set_issuer_name(result.certificate, name) == 1);
+    CHECK(X509_set_subject_name(result.certificate, name) == 1);
+    X509_NAME_free(name);
     add_extension(result.certificate, NID_basic_constraints, "critical,CA:TRUE");
     add_extension(result.certificate, NID_key_usage,
                     "critical,digitalSignature,keyCertSign");
@@ -295,7 +298,8 @@ static void destroy_identity(identity *id)
     free(id->pem);
 }
 
-enum { TLS_ECHO, TLS_REJECT, TLS_TRUNCATE, TLS_STALL, TLS_OBSOLETE, TLS_BULK };
+enum { TLS_ECHO, TLS_REJECT, TLS_TRUNCATE, TLS_STALL, TLS_OBSOLETE, TLS_BULK,
+       TLS_DROP_HANDSHAKE, TLS_RESET_HANDSHAKE };
 
 static pid_t start_tls_server(listener server, const identity *id, int mode)
 {
@@ -306,6 +310,17 @@ static pid_t start_tls_server(listener server, const identity *id, int mode)
         SSL_CTX *context;
         SSL *tls;
         char request[4];
+        if (mode == TLS_DROP_HANDSHAKE || mode == TLS_RESET_HANDSHAKE) {
+            /* Close after ClientHello, before sending a TLS response. */
+            char hello[4096];
+            CHECK(recv(fd, hello, sizeof(hello), 0) > 0);
+            if (mode == TLS_RESET_HANDSHAKE) {
+                struct linger reset = { 1, 0 };
+                CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+            }
+            close(fd);
+            _exit(0);
+        }
         if (mode == TLS_STALL) {
             struct timespec pause = { .tv_nsec = 300000000 };
             nanosleep(&pause, NULL);
@@ -459,14 +474,23 @@ static void tls_special(const identity *id, int mode)
                                    .use_tls = 1, .ca_pem = id->pem,
                                    .ca_pem_length = id->pem_length };
     int rc = tsc_stream_connect(&stream, "127.0.0.1", server.port, &options);
-    if (mode == TLS_STALL || mode == TLS_OBSOLETE) {
+    if (mode == TLS_DROP_HANDSHAKE || mode == TLS_RESET_HANDSHAKE) {
+        CHECK(rc == TSC_ERR_IO);
+        CHECK(stream.implementation == NULL);
+    } else if (mode == TLS_STALL || mode == TLS_OBSOLETE) {
         CHECK(rc == (mode == TLS_STALL ? TSC_ERR_TIMEOUT : TSC_ERR_PROTOCOL));
         CHECK(stream.implementation == NULL);
     } else {
         char byte;
         size_t count;
         CHECK(rc == TSC_OK);
+#ifdef TSC_TEST_ESP32
+        /* Raw socket EOF is never a successful TLS read. The ESP32 owner
+         * needs to distinguish transport loss from a failed certificate. */
+        CHECK(tsc_stream_read(&stream, &byte, 1, &count, 1000) == TSC_ERR_IO);
+#else
         CHECK(tsc_stream_read(&stream, &byte, 1, &count, 1000) == TSC_ERR_PROTOCOL);
+#endif
         CHECK(count == 0);
         /* Also exercises OpenSSL's BIO write path after the peer has closed.
          * The process has default SIGPIPE disposition and must stay alive. */
@@ -492,6 +516,10 @@ int main(void)
         tls_rejected(&valid, 1, 1); /* Trusted root, wrong server identity. */
         tls_rejected(&expired, 0, 1); /* Trusted certificate outside validity. */
         tls_special(&valid, TLS_STALL);
+#ifdef TSC_TEST_ESP32
+        tls_special(&valid, TLS_DROP_HANDSHAKE);
+        tls_special(&valid, TLS_RESET_HANDSHAKE);
+#endif
         tls_special(&valid, TLS_TRUNCATE);
         tls_special(&valid, TLS_OBSOLETE);
         tls_malformed_ca(&valid);

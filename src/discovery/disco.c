@@ -5,6 +5,7 @@
 #include "tailscalec/crypto.h"
 #include "tailscalec/nacl.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if TSC_ENABLE_DISCO
@@ -13,11 +14,10 @@
 #define DISCO_OVERHEAD (DISCO_HEADER_SIZE + TSC_NACL_BOX_MACBYTES)
 #define DISCO_PING_SIZE 46u
 #define DISCO_PONG_SIZE 32u
-#define DISCO_CMM_SIZE (2u + 18u * TSC_MAX_PEER_ENDPOINTS)
-#define DISCO_PACKET_SIZE (DISCO_OVERHEAD + DISCO_PING_SIZE + DISCO_CMM_SIZE)
 #define DISCO_PROBE_TIMEOUT_MS 5000u
 #define DISCO_TRUST_MS 6500u
 #define DISCO_HEARTBEAT_MS 2000u
+#define DISCO_IDLE_MS 120000u
 #define DISCO_RETRY_MS 5000u
 static const uint8_t disco_magic[6] = {0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac};
 
@@ -66,35 +66,64 @@ static int endpoint_decode(tsc_endpoint *ep, const uint8_t in[18]) {
 }
 
 static tsc_disco_peer *find_node(tsc_disco *d, const uint8_t node[32]) {
-    for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
+    for (size_t i = 0; i < d->count; ++i)
         if (d->peers[i].active && !memcmp(d->peers[i].node_key, node, 32))
             return &d->peers[i];
     return NULL;
 }
 
 static tsc_disco_peer *find_disco(tsc_disco *d, const uint8_t key[32]) {
-    for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
+    for (size_t i = 0; i < d->count; ++i)
         if (d->peers[i].active && !memcmp(d->peers[i].disco_key, key, 32))
             return &d->peers[i];
     return NULL;
 }
 
-static void clear_peer_probes(tsc_disco *d, size_t index) {
-    for (size_t i = 0; i < TSC_DISCO_MAX_PROBES; ++i)
-        if (d->probes[i].active && d->probes[i].peer_index == index)
-            tsc_crypto_zero(&d->probes[i], sizeof(d->probes[i]));
+static void clear_peer(tsc_disco_peer *p) {
+    free(p->endpoints);
+    if (p->probes) {
+        tsc_crypto_zero(p->probes, p->probe_count * sizeof(*p->probes));
+        free(p->probes);
+    }
+    tsc_crypto_zero(p, sizeof(*p));
+}
+
+/* Keep indices stable when growing. The old allocation contains shared
+ * keys, so wipe it explicitly before releasing it. */
+static tsc_disco_peer *new_peer(tsc_disco *d) {
+    for (size_t i = 0; i < d->count; ++i)
+        if (!d->peers[i].active) return &d->peers[i];
+    if (d->count == d->capacity) {
+        size_t max = SIZE_MAX / sizeof(*d->peers);
+        if (d->count >= max) return NULL;
+        size_t capacity = d->count && d->count <= max / 2 ? d->count * 2 : d->count + 1;
+        tsc_disco_peer *peers = calloc(capacity, sizeof(*peers));
+        if (!peers && capacity > d->count + 1) {
+            capacity = d->count + 1;
+            peers = calloc(capacity, sizeof(*peers));
+        }
+        if (!peers) return NULL;
+        if (d->peers) {
+            memcpy(peers, d->peers, d->count * sizeof(*peers));
+            tsc_crypto_zero(d->peers, d->count * sizeof(*peers));
+            free(d->peers);
+        }
+        d->peers = peers;
+        d->capacity = capacity;
+    }
+    return &d->peers[d->count++];
 }
 
 static uint64_t deadline(uint64_t now, uint64_t delay) {
     return now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
 }
 
-static void expire(tsc_disco *d, uint64_t now) {
-    for (size_t i = 0; i < TSC_DISCO_MAX_PROBES; ++i) {
-        if (d->probes[i].active &&
-            (now < d->probes[i].sent_ms ||
-             now - d->probes[i].sent_ms >= DISCO_PROBE_TIMEOUT_MS))
-            tsc_crypto_zero(&d->probes[i], sizeof(d->probes[i]));
+static void expire(tsc_disco_peer *p, uint64_t now) {
+    for (size_t i = 0; i < p->probe_count; ++i) {
+        if (p->probes[i].active &&
+            (now < p->probes[i].sent_ms ||
+             now - p->probes[i].sent_ms >= DISCO_PROBE_TIMEOUT_MS))
+            tsc_crypto_zero(&p->probes[i], sizeof(p->probes[i]));
     }
 }
 
@@ -117,6 +146,7 @@ int tsc_disco_init(tsc_disco *d, const tsc_platform *platform,
         all_zero(private_key, 32) || all_zero(node_key, 32)) return TSC_ERR_ARGUMENT;
     memset(d, 0, sizeof(*d));
     d->platform = *platform;
+    d->probe_window = 2;
     if (callbacks) d->callbacks = *callbacks;
     memcpy(d->private_key, private_key, 32);
     memcpy(d->node_key, node_key, 32);
@@ -126,7 +156,10 @@ int tsc_disco_init(tsc_disco *d, const tsc_platform *platform,
 }
 
 void tsc_disco_clear(tsc_disco *d) {
-    if (d) tsc_crypto_zero(d, sizeof(*d));
+    if (!d) return;
+    for (size_t i = 0; i < d->count; ++i) clear_peer(&d->peers[i]);
+    free(d->peers);
+    tsc_crypto_zero(d, sizeof(*d));
 }
 
 int tsc_disco_is_packet(const void *packet, size_t length) {
@@ -135,11 +168,10 @@ int tsc_disco_is_packet(const void *packet, size_t length) {
 
 static int set_peer(tsc_disco *d, const uint8_t node[32],
     const uint8_t key[32], const tsc_endpoint *eps, size_t count, const uint8_t *cached) {
-    uint8_t shared[32];
     if (!d || !d->platform.monotonic_ms || !node || !key ||
         all_zero(node, 32) || all_zero(key, 32) || (!eps && count))
         return TSC_ERR_ARGUMENT;
-    if (count > TSC_MAX_PEER_ENDPOINTS) return TSC_ERR_SPACE;
+    if (count > SIZE_MAX / sizeof(*eps)) return TSC_ERR_SPACE;
     for (size_t i = 0; i < count; ++i)
         if (!endpoint_valid(&eps[i])) return TSC_ERR_ARGUMENT;
     tsc_disco_peer *p = find_node(d, node);
@@ -147,28 +179,40 @@ static int set_peer(tsc_disco *d, const uint8_t node[32],
     /* Ambiguous disco identities need node-key disambiguation; do not silently
      * give an authenticated packet to the wrong node. */
     if (same_key && same_key != p) return TSC_ERR_ARGUMENT;
-    if (!p) {
-        for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
-            if (!d->peers[i].active) { p = &d->peers[i]; break; }
+    /* Frequent coordinator refreshes must not starve late candidates or
+     * trigger a new round of probes if nothing changed. */
+    if (p && same_key == p && p->configured_count == count &&
+        p->endpoint_count == count) {
+        size_t i = 0;
+        while (i < count && tsc_endpoint_equal(&p->endpoints[i], &eps[i])) ++i;
+        if (i == count) return TSC_OK;
     }
-    if (!p) return TSC_ERR_SPACE;
-    int changed = !p->active || memcmp(p->disco_key, key, 32);
-    if (changed) {
+    tsc_endpoint *copy = count ? malloc(count * sizeof(*copy)) : NULL;
+    if (count && !copy) return TSC_ERR_SPACE;
+    if (count) memcpy(copy, eps, count * sizeof(*copy));
+    if (!p || memcmp(p->disco_key, key, 32)) {
+        tsc_disco_peer fresh = {0};
         int status = TSC_OK;
-        if (cached) memcpy(shared, cached, sizeof(shared));
-        else status = tsc_nacl_box_beforenm(shared, key, d->private_key);
-        if (status != TSC_OK) return status;
-        clear_peer_probes(d, (size_t)(p - d->peers));
-        tsc_crypto_zero(p, sizeof(*p));
-        memcpy(p->shared_key, shared, 32);
-        tsc_crypto_zero(shared, sizeof(shared));
-        memcpy(p->node_key, node, 32);
-        memcpy(p->disco_key, key, 32);
-        p->active = 1;
+        if (cached) memcpy(fresh.shared_key, cached, sizeof(fresh.shared_key));
+        else status = tsc_nacl_box_beforenm(fresh.shared_key, key, d->private_key);
+        memcpy(fresh.node_key, node, 32);
+        memcpy(fresh.disco_key, key, 32);
+        fresh.active = 1;
+        if (status == TSC_OK && !p && !(p = new_peer(d))) status = TSC_ERR_SPACE;
+        if (status == TSC_OK) {
+            clear_peer(p);
+            *p = fresh;
+        }
+        tsc_crypto_zero(&fresh, sizeof(fresh));
+        if (status != TSC_OK) {
+            free(copy);
+            return status;
+        }
     }
-    if (count) memmove(p->endpoints, eps, count * sizeof(*eps));
-    p->endpoint_count = count;
-    p->probe_cursor = 0;
+    free(p->endpoints);
+    p->endpoints = copy;
+    p->configured_count = p->endpoint_count = count;
+    p->probe_cursor = count ? p->probe_cursor % count : 0;
     p->next_probe_ms = 0;
     return TSC_OK;
 }
@@ -187,8 +231,7 @@ int tsc_disco_remove_peer(tsc_disco *d, const uint8_t node[32]) {
     if (!d || !node) return TSC_ERR_ARGUMENT;
     tsc_disco_peer *p = find_node(d, node);
     if (!p) return TSC_AGAIN;
-    clear_peer_probes(d, (size_t)(p - d->peers));
-    tsc_crypto_zero(p, sizeof(*p));
+    clear_peer(p);
     return TSC_OK;
 }
 
@@ -202,30 +245,30 @@ int tsc_disco_endpoint(tsc_disco *d, const uint8_t node[32], tsc_endpoint *ep) {
     return TSC_OK;
 }
 
-static size_t peer_quota(const tsc_disco *d) {
-    size_t active_peers = 0;
-    for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) active_peers += d->peers[i].active != 0;
-    size_t quota = TSC_DISCO_MAX_PROBES / active_peers;
-    return quota ? quota : 1;
-}
-
 static int send_probe(tsc_disco *d, tsc_disco_peer *p,
                        const tsc_endpoint *destination, uint64_t now) {
     uint8_t plain[DISCO_PING_SIZE], packet[DISCO_OVERHEAD + DISCO_PING_SIZE];
     tsc_disco_probe_state *probe = NULL;
-    size_t outstanding = 0, quota = peer_quota(d);
-    for (size_t i = 0; i < TSC_DISCO_MAX_PROBES; ++i) {
-        if (d->probes[i].active && d->probes[i].peer_index == (size_t)(p - d->peers) &&
-            ((!destination && d->probes[i].via_relay) ||
-             (destination && !d->probes[i].via_relay &&
-              tsc_endpoint_equal(destination, &d->probes[i].destination))))
-            return TSC_AGAIN; /* Do not fill the table with repeated probes. */
-        if (d->probes[i].active && d->probes[i].peer_index == (size_t)(p - d->peers))
-            ++outstanding;
-        if (!d->probes[i].active && !probe) probe = &d->probes[i];
+    size_t outstanding = 0;
+    for (size_t i = 0; i < p->probe_count; ++i) {
+        if (p->probes[i].active &&
+            ((!destination && p->probes[i].via_relay) ||
+             (destination && !p->probes[i].via_relay &&
+              tsc_endpoint_equal(destination, &p->probes[i].destination))))
+            return TSC_AGAIN;
+        if (p->probes[i].active) ++outstanding;
+        else if (!probe) probe = &p->probes[i];
     }
-    if (outstanding >= quota) return TSC_ERR_SPACE;
-    if (!probe) return TSC_ERR_SPACE;
+    if (outstanding >= d->probe_window) return TSC_ERR_SPACE;
+    if (!probe) {
+        if (p->probe_count >= SIZE_MAX / sizeof(*probe)) return TSC_ERR_SPACE;
+        size_t count = p->probe_count + 1;
+        tsc_disco_probe_state *grown = realloc(p->probes, count * sizeof(*probe));
+        if (!grown) return TSC_ERR_SPACE;
+        p->probes = grown;
+        probe = &grown[p->probe_count++];
+        memset(probe, 0, sizeof(*probe));
+    }
     plain[0] = 1; plain[1] = 0;
     int status = d->platform.random_bytes(d->platform.user, plain + 2, 12);
     if (status != TSC_OK) return status < 0 ? status : TSC_ERR_IO;
@@ -234,7 +277,6 @@ static int send_probe(tsc_disco *d, tsc_disco_peer *p,
     if (status != TSC_OK) return status;
     memset(probe, 0, sizeof(*probe));
     memcpy(probe->txid, plain + 2, 12);
-    probe->peer_index = (size_t)(p - d->peers);
     probe->sent_ms = now;
     probe->active = 1;
     probe->via_relay = destination == NULL;
@@ -246,13 +288,23 @@ static int send_probe(tsc_disco *d, tsc_disco_peer *p,
     return status;
 }
 
-int tsc_disco_probe(tsc_disco *d, const uint8_t node[32], int relay) {
-    if (!d || !node || !d->platform.monotonic_ms) return TSC_ERR_ARGUMENT;
+static void touch_peer(tsc_disco_peer *p, uint64_t now) {
+    if (now >= p->active_until_ms) p->next_probe_ms = 0;
+    p->active_until_ms = deadline(now, DISCO_IDLE_MS);
+}
+
+void tsc_disco_touch(tsc_disco *d, const uint8_t node[32]) {
+    if (!d || !node || !d->platform.monotonic_ms) return;
     tsc_disco_peer *p = find_node(d, node);
-    if (!p) return TSC_ERR_ARGUMENT;
-    uint64_t now = d->platform.monotonic_ms(d->platform.user);
-    expire(d, now);
-    int sent = 0, status, last_error = TSC_AGAIN;
+    if (p) touch_peer(p, d->platform.monotonic_ms(d->platform.user));
+}
+
+/* Scheduled heartbeats and responses to peer discovery must not refresh
+ * the idle timer, otherwise two idle nodes keep each other awake. */
+static int probe_peer(tsc_disco *d, tsc_disco_peer *p, int relay, uint64_t now) {
+    expire(p, now);
+    size_t sent = 0, attempted = 0;
+    int status, last_error = TSC_AGAIN;
     int trusted = p->has_best && now < p->trusted_until_ms;
     if (trusted || (p->has_best && !p->endpoint_count)) {
         status = send_probe(d, p, &p->best_endpoint, now);
@@ -261,21 +313,23 @@ int tsc_disco_probe(tsc_disco *d, const uint8_t node[32], int relay) {
     /* A trusted direct path only needs direct heartbeats/upgrade probes.
      * For an untrusted path, reserve an early slot for the relay probe. */
     int want_relay = relay && d->callbacks.relay_send && !trusted;
-    int alternate = want_relay && peer_quota(d) == 1;
+    int alternate = want_relay && d->probe_window == 1;
     if (alternate && p->relay_next) {
         status = send_probe(d, p, NULL, now);
         if (status == TSC_OK) ++sent; else last_error = status;
         want_relay = 0;
     }
     size_t start = p->endpoint_count ? p->probe_cursor % p->endpoint_count : 0;
-    for (size_t n = 0; n < p->endpoint_count; ++n) {
+    for (size_t n = 0; n < p->endpoint_count && attempted < d->probe_window; ++n) {
         size_t i = (start + n) % p->endpoint_count;
         if (!(trusted && tsc_endpoint_equal(&p->best_endpoint, &p->endpoints[i]))) {
             status = send_probe(d, p, &p->endpoints[i], now);
-            if (status == TSC_OK) {
-                ++sent;
-                p->probe_cursor = (i + 1) % p->endpoint_count;
-            } else last_error = status;
+            if (status == TSC_OK) ++sent; else last_error = status;
+            if (status == TSC_ERR_SPACE) break;
+            /* Pace failed sends as well. A long list of unreachable
+             * addresses must not monopolize the event loop. */
+            ++attempted;
+            p->probe_cursor = (i + 1) % p->endpoint_count;
         }
         if (want_relay) {
             status = send_probe(d, p, NULL, now);
@@ -293,15 +347,24 @@ int tsc_disco_probe(tsc_disco *d, const uint8_t node[32], int relay) {
     return sent ? TSC_OK : last_error;
 }
 
+int tsc_disco_probe(tsc_disco *d, const uint8_t node[32], int relay) {
+    if (!d || !node || !d->platform.monotonic_ms) return TSC_ERR_ARGUMENT;
+    tsc_disco_peer *p = find_node(d, node);
+    if (!p) return TSC_ERR_ARGUMENT;
+    uint64_t now = d->platform.monotonic_ms(d->platform.user);
+    touch_peer(p, now);
+    return probe_peer(d, p, relay, now);
+}
+
 int tsc_disco_tick(tsc_disco *d) {
     if (!d || !d->platform.monotonic_ms) return TSC_ERR_ARGUMENT;
     uint64_t now = d->platform.monotonic_ms(d->platform.user);
-    expire(d, now);
-    for (size_t n = 0; n < TSC_CLIENT_PEER_SLOTS; ++n) {
+    for (size_t n = 0; n < d->count; ++n) {
         size_t i = d->tick_cursor;
-        d->tick_cursor = (d->tick_cursor + 1) % TSC_CLIENT_PEER_SLOTS;
-        if (d->peers[i].active && now >= d->peers[i].next_probe_ms) {
-            int status = tsc_disco_probe(d, d->peers[i].node_key, 1);
+        d->tick_cursor = (d->tick_cursor + 1) % d->count;
+        tsc_disco_peer *p = &d->peers[i];
+        if (p->active && now < p->active_until_ms && now >= p->next_probe_ms) {
+            int status = probe_peer(d, p, 1, now);
             return status == TSC_ERR_SPACE ? TSC_AGAIN : status;
         }
     }
@@ -345,11 +408,10 @@ static int receive_inner(tsc_disco *d, const tsc_endpoint *source,
     }
     if (plain[0] == 2) {
         if (n < DISCO_PONG_SIZE) return TSC_ERR_PROTOCOL;
-        expire(d, now);
-        for (size_t i = 0; i < TSC_DISCO_MAX_PROBES; ++i) {
-            tsc_disco_probe_state *probe = &d->probes[i];
-            if (!probe->active || probe->peer_index != (size_t)(p - d->peers) ||
-                memcmp(probe->txid, plain + 2, 12)) continue;
+        expire(p, now);
+        for (size_t i = 0; i < p->probe_count; ++i) {
+            tsc_disco_probe_state *probe = &p->probes[i];
+            if (!probe->active || memcmp(probe->txid, plain + 2, 12)) continue;
             if ((!source && !probe->via_relay) || (source && probe->via_relay))
                 return TSC_AGAIN;
             if (source && !tsc_endpoint_equal(source, &probe->destination))
@@ -385,17 +447,27 @@ static int receive_inner(tsc_disco *d, const tsc_endpoint *source,
         if (source) return TSC_ERR_PROTOCOL;
         if (plain[1] != 0 || (n - 2) % 18) return TSC_OK;
         size_t count = (n - 2) / 18;
-        if (count > TSC_MAX_PEER_ENDPOINTS) return TSC_ERR_SPACE;
+        /* Each announcement is a fresh set of reachability hints. Retain
+         * coordinator candidates without accumulating stale relay hints. */
+        if (count > SIZE_MAX / sizeof(*p->endpoints) - p->configured_count)
+            return TSC_ERR_SPACE;
+        size_t needed = p->configured_count + count;
+        if (needed > p->endpoint_count) {
+            tsc_endpoint *grown = realloc(p->endpoints, needed * sizeof(*grown));
+            if (!grown) return TSC_ERR_SPACE;
+            p->endpoints = grown;
+        }
+        p->endpoint_count = p->configured_count;
         for (size_t i = 0; i < count; ++i) {
             tsc_endpoint ep;
             if (!endpoint_decode(&ep, plain + 2 + i * 18)) continue;
             int exists = 0;
             for (size_t j = 0; j < p->endpoint_count; ++j)
                 if (tsc_endpoint_equal(&p->endpoints[j], &ep)) { exists = 1; break; }
-            if (!exists && p->endpoint_count < TSC_MAX_PEER_ENDPOINTS)
+            if (!exists)
                 p->endpoints[p->endpoint_count++] = ep;
         }
-        return tsc_disco_probe(d, p->node_key, 0);
+        return probe_peer(d, p, 0, now);
     }
     return TSC_ERR_UNSUPPORTED;
 }
@@ -414,23 +486,26 @@ int tsc_disco_receive_relay(tsc_disco *d, const uint8_t relay_node[32],
 
 int tsc_disco_call_me_maybe(tsc_disco *d, const uint8_t node[32],
                             const tsc_endpoint *eps, size_t count) {
-    uint8_t plain[DISCO_CMM_SIZE], packet[DISCO_OVERHEAD + DISCO_CMM_SIZE];
     if (!d || !node || (!eps && count)) return TSC_ERR_ARGUMENT;
     if (!d->callbacks.relay_send) return TSC_ERR_UNSUPPORTED;
-    if (count > TSC_MAX_PEER_ENDPOINTS) return TSC_ERR_SPACE;
+    if (count > (TSC_MAX_DATAGRAM_SIZE - DISCO_OVERHEAD - 2) / 18) return TSC_ERR_SPACE;
     tsc_disco_peer *p = find_node(d, node);
     if (!p) return TSC_ERR_ARGUMENT;
-    plain[0] = 3; plain[1] = 0;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < count; ++i)
         if (!endpoint_valid(&eps[i])) return TSC_ERR_ARGUMENT;
-        endpoint_encode(plain + 2 + 18 * i, &eps[i]);
-    }
     size_t n = 2 + 18 * count;
-    if (n + DISCO_OVERHEAD > TSC_MAX_DATAGRAM_SIZE) return TSC_ERR_SPACE;
+    uint8_t *plain = malloc(2 * n + DISCO_OVERHEAD);
+    if (!plain) return TSC_ERR_SPACE;
+    uint8_t *packet = plain + n;
+    plain[0] = 3; plain[1] = 0;
+    for (size_t i = 0; i < count; ++i)
+        endpoint_encode(plain + 2 + 18 * i, &eps[i]);
     int status = wrap(d, p, plain, n, packet);
-    if (status != TSC_OK) return status;
-    return d->callbacks.relay_send(d->callbacks.user, p->node_key, packet,
-                                    n + DISCO_OVERHEAD);
+    if (status == TSC_OK)
+        status = d->callbacks.relay_send(d->callbacks.user, p->node_key, packet,
+                                         n + DISCO_OVERHEAD);
+    free(plain);
+    return status;
 }
 
 #endif /* TSC_ENABLE_DISCO */

@@ -30,15 +30,15 @@ the latter does not open an operating-system socket.
 
 | Module | Responsibilities and ownership |
 | --- | --- |
-| `client.h`, `src/client.c` | Caller-owned client, peer table, WireGuard/discovery integration, IPv4 source ownership, local delivery, policy and bounded reply-flow tracking |
-| `control.h`, `src/control/` | Server key discovery, Noise/TS2021, sequential HTTP/2, registration, bounded JSON map parsing, peer/policy updates |
+| `client.h`, `src/client.c` | Caller-owned client, peer table, WireGuard/discovery integration, IPv4 source ownership, local delivery, policy and indexed reply-flow tracking |
+| `control.h`, `src/control/` | Server key discovery, Noise/TS2021, sequential HTTP/2, registration, streaming map projection, peer/policy updates |
 | `wireguard.h`, `src/wireguard/` | Packet engine: handshake, session keys, cookie replies, replay protection, rekey/keepalive timers; optional hybrid post-quantum handshake with ML-KEM-768 |
 | `packet.h`, `src/packet.c` | IPv4/UDP framing, lengths and checksums |
-| `policy.h`, `src/policy.c` | Fixed-capacity packet-filter rules; malformed, unsupported or oversized rules fail closed |
-| `disco.h`, `src/discovery/` | Authenticated DISCO messages, bounded probes/candidates, direct-path validation and relay message hooks |
+| `policy.h`, `src/policy.c` | Dynamic allow rules with sorted, merged source intervals |
+| `disco.h`, `src/discovery/` | Authenticated DISCO messages, paced probes and dynamic candidates, direct-path validation and relay message hooks |
 | `derp.h`, `src/derp/` | Incremental DERP v2 HTTP upgrade and frame engine; borrowed input events and bounded output backpressure |
 | `stun.h`, `src/stun.c` | Transaction-matched STUN requests, IPv4/IPv6 mapped-address parsing, retries and finite deadlines |
-| `tcp.h`, `src/tcp/` | Optional isolated, namespaced lwIP IPv4 TCP implementation with fixed pools and connection limits |
+| `tcp.h`, `src/tcp/` | Optional isolated, namespaced lwIP IPv4 TCP implementation with heap-allocated connections and buffers |
 | `tsc.h`, `socket.h`, `platform/` | Nonblocking underlying UDP, clocks, entropy, resolver and platform sockets |
 | `crypto.h`, `stream.h` | Provider-backed crypto and underlying TCP/TLS; OpenSSL on POSIX, mbedTLS on ESP-IDF |
 
@@ -91,9 +91,16 @@ discovered over HTTP requires a trusted network or an independently pinned key.
 WireGuard receives authenticate before reporting inner plaintext or endpoint
 rebinding. The client additionally checks the authenticated peer's source
 address, local destination, packet framing/checksums and policy before invoking
-an application handler. Outbound reply-flow tracking is bounded. Unsupported
-packet-filter syntax, map capacity exhaustion and failed map updates disable
-traffic until a valid map is installed; no fallback allows all traffic.
+an application handler. Reverse flows are indexed by tuple and expire in
+protocol-specific idle queues. A change to the compiled policy or local IP
+clears them. Address reassignment removes the affected flows.
+
+A failed refresh disables traffic by default. With a nonzero `max_stale_ms`,
+the previous complete map can survive temporary transport errors and
+allocation failures during staging. The grace period runs from the last
+successful commit. A retry never resets this deadline. Rejected authorization,
+malformed policy and failed installation of new indexes disable traffic.
+Callers must service the client regularly, even during a coordinator outage.
 
 Packet polling, sends, direct receives and relay receives enforce known key
 expiration locally using authenticated control time and the monotonic clock.
@@ -118,31 +125,36 @@ protocol sources. Consumers receive that same header through the target's public
 compile definitions. Headers and library objects compiled with different
 settings have incompatible layouts and must not be mixed.
 
-The principal storage controls are:
+The control plane decodes one peer at a time from the HTTP/2 stream. It
+retains a projected map with policy JSON and the local node, reusing token
+storage across peers. Only after validation does ownership move to the
+installed map. The old map remains visible while receiving the replacement.
+The control plane still opens a fresh full-map stream on each refresh.
+It does not apply queued deltas.
 
-| Limit | Storage affected |
+The directory has sorted indexes for identities, IPv4, endpoints and discovery
+keys. Peers with ambiguous discovery keys can use WireGuard but have no
+discovery path. Active peers occupy a separate cache. Each contacted peer can
+also own replay history after eviction. Expiry is checked against the next
+deadline, avoiding a scan on each packet. The client owns these allocations
+until close. A standalone policy must start zeroed and be released using
+`tsc_policy_clear`. Treat a map obtained from `tsc_control_get_map` as a
+borrow valid only until the next update, expiry or failure.
+
+| Setting | Storage affected |
 | --- | --- |
-| `TSC_MAX_PEERS`, `TSC_CONTROL_MAX_ENDPOINTS` | Peer maps, WireGuard sessions, endpoint candidates and discovery state |
-| `TSC_MAX_DATAGRAM_SIZE`, `TSC_MTU` | Underlying receive and client packet scratch buffers, maximum inner packet |
-| `TSC_MAX_UDP_PORTS`, `TSC_MAX_FLOWS` | Application port table and bounded return-traffic tracking |
-| `TSC_CONTROL_RESPONSE_SIZE`, `TSC_CONTROL_JSON_TOKENS` | Full response bytes and fixed JSON token table |
-| `TSC_MAX_FILTER_RULES`, `TSC_MAX_FILTER_SOURCES`, `TSC_MAX_FILTER_DESTINATIONS` | Policy arrays in both installed and staging maps |
-| `TSC_DISCO_MAX_PROBES` | Outstanding authenticated discovery transactions |
-| `TSC_DERP_MAX_FRAME_SIZE`, `TSC_DERP_MAX_HTTP_HEADER` | DERP receive/transmit storage |
-| `TSC_MAX_TCP_CONNECTIONS`, `TSC_MAX_TCP_LISTENERS`, `TSC_TCP_SEND_BUFFER`, `TSC_TCP_RECEIVE_BUFFER` | TCP handles, fixed arena/pools, receive rings and queued payload |
-| `TSC_TCP_MSS` | TCP segment payload, default 536; can increase to tunnel MTU minus 40 with sufficient send/receive buffers |
-| `TSC_ENABLE_HYBRID` | 1.2 KiB in the WireGuard device and 96 bytes per peer, about 11 KiB of code, and 12–18 KiB of heap temporaries during each hybrid handshake step; needs 1348-byte datagrams |
+| `session_capacity` or default `TSC_MAX_SESSIONS` | Resident WireGuard sessions plus one candidate |
+| `TSC_CONTROL_COMPACT_PEERS` | Compact IPv4 endpoint storage |
+| `TSC_MAX_DATAGRAM_SIZE`, `TSC_MTU` | Packet scratch buffers and maximum inner packet |
+| `TSC_DERP_MAX_FRAME_SIZE`, `TSC_DERP_MAX_HTTP_HEADER` | Per-transport DERP protocol buffers |
+| `TSC_TCP_SEND_BUFFER`, `TSC_TCP_RECEIVE_BUFFER`, `TSC_TCP_MSS` | Per-connection buffers and segment size |
+| `TSC_ENABLE_HYBRID` | Temporary heap during handshake processing and additional WireGuard state |
 
-The packet engines do not allocate an unbounded heap or queue. Hybrid
-handshakes are the exception within WireGuard: ML-KEM's large temporaries and
-the rebuilt decapsulation key come from `malloc` for the duration of one
-handshake step, keeping them off small task stacks; a failed allocation fails
-that handshake attempt. Control allocates
-one fixed-size context containing current/staging maps, request/response buffers,
-JSON tokens and fixed Noise/HTTP2 state. `tsc_control_memory_size()` reports that
-context size; add `sizeof(tsc_client)`, owned socket/DERP/TCP objects, TCP private
-pools, call stacks and provider costs when budgeting a program. JSON is bounded
-but is not yet parsed directly from the stream into final state.
+`tsc_control_memory_size()` reports the fixed context only.
+`tsc_control_scratch_size()` reports the initial request buffer. Add both map
+generations during refresh, projected JSON, indexes, policies and application
+connections when sizing a deployment. Protocol length fields, address space
+and the available heap remain real limits.
 
 OpenSSL/mbedTLS, the platform stream adapter, OS/lwIP sockets and resolver have
 their own heap/stack costs. A smaller feature header is therefore not by itself
@@ -171,7 +183,7 @@ advertised. Run it before the client's receive loop, or supply your own packet
 demultiplexer; two independent pollers must not consume each other's datagrams.
 
 The private TCP implementation supports one live stack per process/firmware.
-It has its own namespaced lwIP symbols and fixed pools, leaving ESP-IDF's native
+It has its own namespaced lwIP symbols and private allocations, leaving ESP-IDF's native
 network stack separate. See [TCP bounds and integration](../src/tcp/README.md).
 
 ## Validation boundaries

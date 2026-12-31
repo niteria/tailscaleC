@@ -19,6 +19,8 @@ def main():
         ("default", root / "config.h", {"stun", "client", "udp", "tcp", "disco", "derp", "hybrid"}),
         ("client_lan", root / "profiles/client_lan.h", {"client", "udp", "disco"}),
         ("embedded_udp", root / "profiles/embedded_udp.h", {"client", "udp", "disco"}),
+        ("openbeken", root / "profiles/openbeken.h", {"stun", "client", "disco"}),
+        ("esp32_tailnet", root / "examples/esp32_tailnet/config.h", {"client", "udp", "disco"}),
         ("client_plain", root / "profiles/client_plain.h", {"client", "udp"}),
         ("tcp_only", root / "profiles/tcp_only.h", {"client", "tcp"}),
         ("ipv4", root / "profiles/ipv4.h", {"stun"}),

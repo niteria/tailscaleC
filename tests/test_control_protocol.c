@@ -10,6 +10,7 @@ typedef struct {
     size_t input_size, input_offset, output_size, chunk;
     int read_error, write_error;
     uint64_t nonce;
+    void (*refill)(void);
 } mock_stream;
 static mock_stream mock;
 static const uint8_t key[32] = {1, 3, 7, 19, 21, 47, 91};
@@ -18,6 +19,7 @@ int tsc_stream_read(tsc_stream *stream, void *buffer, size_t capacity,
                     size_t *received, uint32_t timeout_ms)
 {
     mock_stream *m = stream->implementation;
+    if (m->input_size == m->input_offset && m->refill) m->refill();
     size_t length = m->input_size - m->input_offset;
     (void)timeout_ms;
     *received = 0;
@@ -151,6 +153,17 @@ static void test_noise(void)
     setup(&noise, &stream, 9);
     memcpy(mock.input, "\3\0\20", 3); mock.input_size = 3;
     CHECK(tsc_noise_read(&noise, buffer, sizeof(buffer), &count) == TSC_ERR_PROTOCOL);
+    /* Orderly EOF between Noise records means the transport closed.
+     * A fragment of a record is still truncated. */
+    setup(&noise, &stream, 9);
+    CHECK(tsc_noise_read(&noise, buffer, sizeof(buffer), &count) == TSC_ERR_IO);
+    CHECK(noise.failed && !noise.ready && !count);
+    setup(&noise, &stream, 9);
+    record(data, 20); mock.input_size = 1;
+    CHECK(tsc_noise_read(&noise, buffer, sizeof(buffer), &count) == TSC_ERR_TRUNCATED);
+    setup(&noise, &stream, 9);
+    record(data, 20); mock.input_size = 3;
+    CHECK(tsc_noise_read(&noise, buffer, sizeof(buffer), &count) == TSC_ERR_TRUNCATED);
     setup(&noise, &stream, 9);
     record(data, 20); --mock.input_size;
     CHECK(tsc_noise_read(&noise, buffer, sizeof(buffer), &count) == TSC_ERR_TRUNCATED);
@@ -281,6 +294,61 @@ static void test_h2(void)
     CHECK(h2.stream_open && h2.active_stream == 3 && status == 200 && length == 6);
     CHECK(!memcmp(response, "\2\0\0\0{}", 6));
 
+    /* EarlyNoise challenge can follow a large extension. */
+    setup(&noise, &stream, 2);
+    memset(body, ' ', sizeof(body));
+    record("\377\377\377TS\0\0\76\200", 9);
+    const char challenge[] = "{\"nodeKeyChallenge\":\"chalpub:"
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"}";
+    memcpy(body + sizeof(body) - sizeof(challenge) + 1, challenge, sizeof(challenge)-1);
+    plaintext(body, sizeof(body));
+    frame(4, 0, 0, NULL, 0);
+    CHECK(tsc_h2_start(&h2, &noise) == TSC_OK && h2.has_challenge);
+    frame(1, 5, 1, &status200, 1);
+    memset(response, 'a', 20000);
+    response[0] = '/'; response[20000] = 0;
+    CHECK(tsc_h2_post(&h2, "localhost", (const char *)response, NULL, 0,
+        body, sizeof(body), &length, &status) == TSC_OK);
+
+    /* Long header blocks may cross CONTINUATION frames. */
+    start_h2(&h2, &noise, &stream);
+    memset(body, 0x90, sizeof(body)); /* Static accept-encoding header */
+    body[0] = status200;
+    frame(1, 1, 1, body, sizeof(body));
+    frame(9, 4, 1, body + 1, sizeof(body)-1);
+    CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
+        response, sizeof(response), &length, &status) == TSC_OK);
+    CHECK(status == 200 && !length);
+
+    /* The default streaming path accepts a full wire-length map without
+     * buffering it or requiring an application-selected byte ceiling. */
+    start_h2(&h2, &noise, &stream);
+    frame(1, 4, 1, &status200, 1);
+    const uint8_t large_prefix[] = {0, 0x71, 2, 0}; /* 160000 payload bytes */
+    frame(0, 0, 1, large_prefix, sizeof(large_prefix));
+    for (i = 0; i < 10; ++i) {
+        for (size_t j = 0; j < sizeof(body); ++j)
+            body[j] = (uint8_t)(i * sizeof(body) + j);
+        frame(0, 0, 1, body, sizeof(body));
+    }
+    map_sink large = {0};
+    CHECK(tsc_h2_post_map_stream(&h2, "localhost", "/machine/map", "{}", 2,
+        0, stream_map, &large, &status) == TSC_OK);
+    CHECK(large.count == 160000 && status == 200);
+
+    /* Registration and endpoint responses have no map prefix. */
+    start_h2(&h2, &noise, &stream);
+    frame(1, 4, 1, &status200, 1);
+    for (i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < sizeof(body); ++j)
+            body[j] = (uint8_t)(i * sizeof(body) + j);
+        frame(0, i == 3 ? 1 : 0, 1, body, sizeof(body));
+    }
+    map_sink registration = {0};
+    CHECK(tsc_h2_post_stream(&h2, "localhost", "/machine/register", "{}", 2,
+        stream_map, &registration, &status) == TSC_OK);
+    CHECK(registration.count == 64000 && status == 200 && !h2.stream_open);
+
     /* Streaming sink: split prefix, multiple DATA frames, full-size Noise
      * receive records, first-map boundary and bounded delivery chunks. */
     start_h2(&h2, &noise, &stream);
@@ -355,6 +423,28 @@ static void test_h2(void)
     CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
                response, sizeof(response), &length, &status) == TSC_ERR_PROTOCOL);
 
+    /* GOAWAY announces connection shutdown. Validate framing and consume
+     * the authenticated error code and optional debug data before retrying. */
+    static const char shutdown[] = "\0\0\0\1\0\0\0\0restart";
+    start_h2(&h2, &noise, &stream);
+    frame(7, 0, 0, shutdown, sizeof(shutdown) - 1);
+    CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
+               response, sizeof(response), &length, &status) == TSC_ERR_IO);
+    CHECK(h2.failed && mock.input_offset == mock.input_size);
+    start_h2(&h2, &noise, &stream);
+    frame(7, 0, 1, shutdown, 8);
+    CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
+               response, sizeof(response), &length, &status) == TSC_ERR_PROTOCOL);
+    start_h2(&h2, &noise, &stream);
+    frame(7, 0, 0, shutdown, 7);
+    CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
+               response, sizeof(response), &length, &status) == TSC_ERR_PROTOCOL);
+    start_h2(&h2, &noise, &stream);
+    frame(7, 0, 0, shutdown, 8);
+    mock.input[mock.input_size - 1] ^= 1;
+    CHECK(tsc_h2_post(&h2, "localhost", "/", NULL, 0,
+               response, sizeof(response), &length, &status) == TSC_ERR_PROTOCOL);
+
     setup(&noise, &stream, 1);
     frame(4, 0, 0, "x", 1); /* SETTINGS length must be a multiple of six. */
     CHECK(tsc_h2_start(&h2, &noise) == TSC_ERR_PROTOCOL);
@@ -393,8 +483,82 @@ static void test_mutated_header_blocks(void)
     }
 }
 
+/* Exercise a full refresh with actual Noise records, HTTP/2 flow control and
+ * the production map parser. Generate one DATA frame at a time so the test
+ * adapter never needs a second copy of this directory. */
+#include "../src/control/control.c"
+
+int tsc_stream_connect(tsc_stream *s, const char *host, uint16_t port,
+                       const tsc_stream_options *options)
+{
+    (void)s; (void)host; (void)port; (void)options;
+    return TSC_ERR_IO;
+}
+void tsc_stream_close(tsc_stream *s) { s->implementation = NULL; }
+
+enum { population = 100000 };
+static unsigned generated;
+static unsigned generate_peers(char *data, size_t capacity)
+{
+    size_t used = 0;
+    while (generated < population && capacity - used >= 192) {
+        unsigned i = ++generated;
+        int n = snprintf(data + used, capacity - used,
+            "%s{\"ID\":%u,\"Key\":\"nodekey:%064x\",\"Addresses\":[\"100.%u.%u.%u/32\"]}",
+            i == 1 ? "" : ",", i + 1, i + 1, 64 + (i >> 16), (i >> 8) & 255, i & 255);
+        CHECK(n > 0 && (size_t)n < capacity - used);
+        used += (size_t)n;
+    }
+    return (unsigned)used;
+}
+
+static void refill_map(void)
+{
+    char bytes[16000];
+    mock.input_offset = mock.input_size = 0;
+    if (generated < population) {
+        unsigned n = generate_peers(bytes, sizeof(bytes));
+        frame(0, 0, 3, bytes, n);
+    } else {
+        frame(0, 0, 3, "]}", 2);
+        mock.refill = NULL;
+    }
+}
+
+static void test_large_refresh(void)
+{
+    static const char prefix[] = "{\"Node\":{\"ID\":1,\"Key\":\"nodekey:"
+        "1111111111111111111111111111111111111111111111111111111111111111"
+        "\",\"Addresses\":[\"100.64.0.0/32\"]},\"Peers\":[";
+    char bytes[16000];
+    uint32_t length = sizeof(prefix) - 1 + 2;
+    generated = 0;
+    while (generated < population) length += generate_peers(bytes, sizeof(bytes));
+    const uint8_t size[] = {length, length >> 8, length >> 16, length >> 24};
+    const uint8_t status = 0x88;
+    control_impl c = {0};
+    strcpy(c.authority, "localhost");
+    memset(c.node_public, 0x11, 32);
+    start_h2(&c.h2, &c.noise, &c.stream);
+    mock.chunk = 2048;
+    frame(1, 5, 1, &status, 1); /* Endpoint update. */
+    frame(1, 4, 3, &status, 1);
+    frame(0, 0, 3, size, sizeof(size));
+    frame(0, 0, 3, prefix, sizeof(prefix) - 1);
+    generated = 0;
+    mock.refill = refill_map;
+    CHECK(scratch_open(&c) == TSC_OK);
+    CHECK(fetch_map(&c) == TSC_OK);
+    CHECK(c.map.peer_count == population && c.map.peers[population - 1].id == population + 1);
+    CHECK(!mock.refill && c.map_valid && c.map.generation == 1);
+    printf("Control refresh: %u visible peers, %u JSON bytes\n", population, (unsigned)length);
+    map_storage_clear(&c);
+    scratch_close(&c);
+}
+
 int main(void)
 {
+    test_large_refresh();
     test_noise();
     test_h2();
     test_mutated_header_blocks();

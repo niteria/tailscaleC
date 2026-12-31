@@ -20,6 +20,7 @@
  * SOFTWARE.
  */
 #include "protocol.h"
+#include "grow.h"
 #include <limits.h>
 #include <string.h>
 
@@ -169,7 +170,17 @@ static int control_frame(tsc_h2 *h2, const frame *f)
         if (f->length != 4 || !f->stream) return fail(h2, TSC_ERR_PROTOCOL);
         if (f->stream < h2->active_stream) return discard(h2, f->length);
         return fail(h2, TSC_ERR_PROTOCOL);
-    case GOAWAY: case PUSH_PROMISE:
+    case GOAWAY:
+        /* Connection shutdown is retryable only after authenticating the
+         * complete frame. A server reports a client stream (odd) or zero. */
+        if (f->stream || f->length < 8) return fail(h2, TSC_ERR_PROTOCOL);
+        result = read_bytes(h2, bytes, 8);
+        if (result != TSC_OK) return result;
+        value = load32(bytes) & UINT32_C(0x7fffffff);
+        if (value && !(value & 1)) return fail(h2, TSC_ERR_PROTOCOL);
+        result = discard(h2, f->length - 8);
+        return result == TSC_OK ? fail(h2, TSC_ERR_IO) : result;
+    case PUSH_PROMISE:
         return fail(h2, TSC_ERR_PROTOCOL);
     case PRIORITY:
         if (!f->stream || f->length != 5) return fail(h2, TSC_ERR_PROTOCOL);
@@ -191,7 +202,7 @@ static void read_challenge(tsc_h2 *h2, const uint8_t *json, size_t length)
 {
     static const char field[] = "\"nodeKeyChallenge\"";
     size_t i;
-    for (i = 0; i + sizeof(field) - 1 < length; ++i) {
+    for (i = 0; i < length && length - i > sizeof(field) - 1; ++i) {
         size_t j, k;
         if (memcmp(json + i, field, sizeof(field) - 1)) continue;
         j = i + sizeof(field) - 1;
@@ -212,13 +223,35 @@ static void read_challenge(tsc_h2 *h2, const uint8_t *json, size_t length)
     }
 }
 
+typedef struct {
+    uint8_t *bytes;
+    size_t used, capacity;
+} header_block;
+
+/* Grow as records arrive. A length prefix alone must not trigger a large
+ * allocation before the corresponding bytes are received. */
+static int read_block(tsc_h2 *h2, header_block *block, size_t length)
+{
+    while (length) {
+        size_t n = length > TSC_NOISE_PLAINTEXT_SIZE ? TSC_NOISE_PLAINTEXT_SIZE : length;
+        if (n > SIZE_MAX - block->used) return fail(h2, TSC_ERR_SPACE);
+        uint8_t *bytes = tsc_control_grow(block->bytes, &block->capacity, block->used + n, 1);
+        if (!bytes) return fail(h2, TSC_ERR_SPACE);
+        block->bytes = bytes;
+        int result = read_bytes(h2, bytes + block->used, n);
+        if (result != TSC_OK) return result;
+        block->used += n;
+        length -= n;
+    }
+    return TSC_OK;
+}
+
 int tsc_h2_start(tsc_h2 *h2, tsc_noise *noise)
 {
     static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    uint8_t settings[18] = {
+    uint8_t settings[12] = {
         0, 1, 0, 0, 0, 0, /* HEADER_TABLE_SIZE = 0: bounded HPACK state. */
         0, 2, 0, 0, 0, 0, /* ENABLE_PUSH = 0. */
-        0, 6, 0, 0, 0, 0  /* MAX_HEADER_LIST_SIZE. */
     };
     uint8_t first[9];
     frame f;
@@ -231,7 +264,6 @@ int tsc_h2_start(tsc_h2 *h2, tsc_noise *noise)
     h2->tx_stream_window = 65535;
     h2->tx_connection_window = 65535;
     h2->server_max_frame = 16384;
-    store32(settings + 14, TSC_CONTROL_HEADER_SIZE);
     result = tsc_noise_send(noise, preface, sizeof(preface) - 1);
     if (result != TSC_OK) return fail(h2, result);
     result = send_frame(h2, SETTINGS, 0, 0, settings, sizeof(settings));
@@ -239,11 +271,11 @@ int tsc_h2_start(tsc_h2 *h2, tsc_noise *noise)
     result = read_bytes(h2, first, sizeof(first));
     if (result != TSC_OK) return result;
     if (!memcmp(first, "\xff\xff\xff" "TS", 5)) {
-        uint32_t length = load32(first + 5);
-        if (length > sizeof(h2->header_buffer)) return fail(h2, TSC_ERR_SPACE);
-        result = read_bytes(h2, h2->header_buffer, length);
+        header_block block = {0};
+        result = read_block(h2, &block, load32(first + 5));
+        if (result == TSC_OK) read_challenge(h2, block.bytes, block.used);
+        free(block.bytes);
         if (result != TSC_OK) return result;
-        read_challenge(h2, h2->header_buffer, length);
         result = read_frame(h2, &f);
         if (result != TSC_OK) return result;
     } else {
@@ -274,20 +306,50 @@ static int encode_integer(uint8_t *out, size_t capacity, size_t *position,
     return TSC_OK;
 }
 
-static int literal(tsc_h2 *h2, size_t *position, uint32_t name,
+static int literal(uint8_t *bytes, size_t capacity, size_t *position, uint32_t name,
                      const char *value)
 {
     size_t length = strlen(value);
-    int result = encode_integer(h2->header_buffer, sizeof(h2->header_buffer),
+    int result = encode_integer(bytes, capacity,
                                   position, name, 4, 0);
     if (result != TSC_OK || length > UINT32_MAX) return TSC_ERR_SPACE;
-    result = encode_integer(h2->header_buffer, sizeof(h2->header_buffer),
+    result = encode_integer(bytes, capacity,
                                position, (uint32_t)length, 7, 0);
-    if (result != TSC_OK || length > sizeof(h2->header_buffer) - *position)
+    if (result != TSC_OK || length > capacity - *position)
         return TSC_ERR_SPACE;
-    memcpy(h2->header_buffer + *position, value, length);
+    memcpy(bytes + *position, value, length);
     *position += length;
     return TSC_OK;
+}
+
+static int send_headers(tsc_h2 *h2, const char *path, const char *authority, int ended)
+{
+    /* A uint32 HPACK integer uses at most six bytes including the prefix.
+     * Reserve two integers per literal and two static indexed fields. */
+    size_t capacity = 2 + 3 * 12 + strlen("application/json");
+    size_t path_len = strlen(path), host_len = strlen(authority);
+    if (path_len > SIZE_MAX - capacity || host_len > SIZE_MAX - capacity - path_len)
+        return fail(h2, TSC_ERR_SPACE);
+    capacity += path_len + host_len;
+    uint8_t *bytes = malloc(capacity);
+    if (!bytes) return fail(h2, TSC_ERR_SPACE);
+    size_t position = 0;
+    bytes[position++] = 0x83; /* :method POST */
+    bytes[position++] = 0x86; /* :scheme http inside Noise */
+    int result = literal(bytes, capacity, &position, 4, path);
+    if (!result) result = literal(bytes, capacity, &position, 1, authority);
+    if (!result) result = literal(bytes, capacity, &position, 31, "application/json");
+    for (size_t sent = 0; !result && sent < position;) {
+        size_t n = position - sent;
+        if (n > h2->server_max_frame) n = h2->server_max_frame;
+        uint8_t flags = sent + n == position ? END_HEADERS : 0;
+        if (!sent && ended) flags |= END_STREAM;
+        result = send_frame(h2, sent ? CONTINUATION : HEADERS, flags,
+                            h2->active_stream, bytes + sent, (uint32_t)n);
+        sent += n;
+    }
+    free(bytes);
+    return result ? fail(h2, result) : TSC_OK;
 }
 
 static int decode_integer(const uint8_t *data, size_t length, size_t *position,
@@ -373,10 +435,9 @@ static int decode_status(const string *s, unsigned *status)
     return TSC_OK;
 }
 
-static int parse_headers(tsc_h2 *h2, size_t length)
+static int parse_headers(tsc_h2 *h2, const uint8_t *data, size_t length)
 {
     static const unsigned statuses[] = {200, 204, 206, 304, 400, 404, 500};
-    const uint8_t *data = h2->header_buffer;
     size_t position = 0;
     unsigned found_status = 0;
     while (position < length) {
@@ -420,7 +481,7 @@ static int parse_headers(tsc_h2 *h2, size_t length)
 
 static int response_headers(tsc_h2 *h2, frame *f, int *ended)
 {
-    size_t length = 0;
+    header_block block = {0};
     uint8_t prefix[6];
     unsigned padding = 0;
     uint32_t available;
@@ -444,22 +505,22 @@ static int response_headers(tsc_h2 *h2, frame *f, int *ended)
     if (padding > available) return fail(h2, TSC_ERR_PROTOCOL);
     available -= padding;
     for (;;) {
-        if (available > sizeof(h2->header_buffer) - length)
-            return fail(h2, TSC_ERR_SPACE);
-        result = read_bytes(h2, h2->header_buffer + length, available);
-        if (result != TSC_OK) return result;
-        length += available;
+        result = read_block(h2, &block, available);
+        if (result != TSC_OK) break;
         result = discard(h2, padding);
-        if (result != TSC_OK) return result;
-        if (f->flags & END_HEADERS) break;
+        if (result != TSC_OK || (f->flags & END_HEADERS)) break;
         result = read_frame(h2, f);
-        if (result != TSC_OK) return result;
-        if (f->type != CONTINUATION || f->stream != h2->active_stream)
-            return fail(h2, TSC_ERR_PROTOCOL);
+        if (result != TSC_OK) break;
+        if (f->type != CONTINUATION || f->stream != h2->active_stream) {
+            result = fail(h2, TSC_ERR_PROTOCOL);
+            break;
+        }
         available = f->length;
         padding = 0;
     }
-    return parse_headers(h2, length);
+    if (result == TSC_OK) result = parse_headers(h2, block.bytes, block.used);
+    free(block.bytes);
+    return result;
 }
 
 static int post(tsc_h2 *h2, const char *authority, const char *path,
@@ -469,7 +530,7 @@ static int post(tsc_h2 *h2, const char *authority, const char *path,
 {
     const uint8_t *request_bytes = request;
     uint8_t *response_bytes = response;
-    size_t position = 0, sent = 0, map_length = 0;
+    size_t sent = 0, map_length = 0;
     int result, ended = 0;
     frame f;
     uint8_t prefix[4], chunk_buffer[256];
@@ -490,14 +551,7 @@ static int post(tsc_h2 *h2, const char *authority, const char *path,
     h2->next_stream += 2;
     h2->status = 0;
     h2->tx_stream_window = h2->server_initial_window;
-    h2->header_buffer[position++] = 0x83; /* :method POST */
-    h2->header_buffer[position++] = 0x86; /* :scheme http inside Noise */
-    result = literal(h2, &position, 4, path);
-    if (result == TSC_OK) result = literal(h2, &position, 1, authority);
-    if (result == TSC_OK) result = literal(h2, &position, 31, "application/json");
-    if (result != TSC_OK) return fail(h2, result);
-    result = send_frame(h2, HEADERS, END_HEADERS | (!request_length ? END_STREAM : 0),
-                       h2->active_stream, h2->header_buffer, (uint32_t)position);
+    result = send_headers(h2, path, authority, !request_length);
     if (result != TSC_OK) return result;
     while (sent < request_length) {
         size_t chunk = request_length - sent;
@@ -558,12 +612,19 @@ static int post(tsc_h2 *h2, const char *authority, const char *path,
             if (!map_mode || h2->status != 200) {
                 if (length > response_capacity - *response_length)
                     return fail(h2, TSC_ERR_SPACE);
-                if (length) {
-                    result = sink ? discard(h2, length) :
-                        read_bytes(h2, response_bytes + *response_length, length);
+                while (length) {
+                    size_t chunk = length;
+                    if (sink && chunk > sizeof(chunk_buffer)) chunk = sizeof(chunk_buffer);
+                    uint8_t *dest = sink ? chunk_buffer : response_bytes + *response_length;
+                    result = read_bytes(h2, dest, chunk);
                     if (result != TSC_OK) return result;
+                    if (sink && !map_mode) {
+                        result = sink(user, dest, chunk);
+                        if (result != TSC_OK) return fail(h2, result);
+                    }
+                    *response_length += chunk;
+                    length -= (uint32_t)chunk;
                 }
-                *response_length += length;
             } else {
                 while (length) {
                     size_t needed = *response_length < 4 ?
@@ -626,6 +687,16 @@ int tsc_h2_post(tsc_h2 *h2, const char *authority, const char *path,
                  response_capacity, response_length, http_status, 0, NULL, NULL);
 }
 
+int tsc_h2_post_stream(tsc_h2 *h2, const char *authority, const char *path,
+    const void *request, size_t request_length,
+    int (*sink)(void *, const void *, size_t), void *user, unsigned *http_status)
+{
+    size_t received;
+    if (!sink) return TSC_ERR_ARGUMENT;
+    return post(h2, authority, path, request, request_length, NULL,
+        SIZE_MAX, &received, http_status, 0, sink, user);
+}
+
 int tsc_h2_post_map(tsc_h2 *h2, const char *authority, const char *path,
     const void *request, size_t request_length, void *response,
     size_t response_capacity, size_t *response_length, unsigned *http_status)
@@ -641,5 +712,5 @@ int tsc_h2_post_map_stream(tsc_h2 *h2, const char *authority, const char *path,
     size_t received = 0;
     if (!sink || maximum_json > SIZE_MAX - 4) return TSC_ERR_ARGUMENT;
     return post(h2, authority, path, request, request_length, NULL,
-        maximum_json + 4, &received, http_status, 1, sink, user);
+        maximum_json ? maximum_json + 4 : SIZE_MAX, &received, http_status, 1, sink, user);
 }

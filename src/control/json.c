@@ -147,6 +147,21 @@ static int string_unit(const char *text, size_t length, size_t *position,
     return TSC_OK;
 }
 
+int tsc_json_string_prefix(const char *text, size_t length, size_t *consumed)
+{
+    size_t position = 0;
+    *consumed = 0;
+    while (position < length) {
+        unsigned char output[4];
+        size_t width;
+        int r = string_unit(text, length, &position, output, &width);
+        if (r == TSC_ERR_TRUNCATED) break;
+        if (r) return r;
+        *consumed = position;
+    }
+    return TSC_OK;
+}
+
 static int read_string(const char *text, size_t length, size_t *position,
                         tsc_json_token *token)
 {
@@ -220,9 +235,26 @@ static int read_literal(const char *text, size_t length, size_t *position,
     return TSC_OK;
 }
 
-int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
-                   size_t capacity, size_t *count)
+static int policy_array(const char *text, const tsc_json_token *tokens,
+                         uint32_t parent, uint32_t index)
 {
+    if (parent == TSC_JSON_NONE || tokens[0].type != TSC_JSON_OBJECT ||
+        tokens[parent].type != TSC_JSON_OBJECT ||
+        (parent && tokens[parent].parent != 0)) return 0;
+    /* PacketFilter is an array at the root. PacketFilters is an object
+     * whose named child arrays each contain an independent rule set. */
+    const tsc_json_token *key = &tokens[(parent ? parent : index) - 1];
+    const char *expected = parent ? "PacketFilters" : "PacketFilter";
+    char name[sizeof("PacketFilters")];
+    size_t n;
+    return !tsc_json_string_copy(text, key, name, sizeof(name), &n) &&
+           n == strlen(expected) && !memcmp(name, expected, n);
+}
+
+static int parse_json(const char *text, size_t length, tsc_json_token *tokens,
+                      size_t capacity, size_t *count, size_t *consumed, int map)
+{
+    uint32_t policy = TSC_JSON_NONE;
     if (count == NULL)
         return TSC_ERR_ARGUMENT;
     *count = 0;
@@ -234,13 +266,13 @@ int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
     uint32_t parent = TSC_JSON_NONE;
     for (;;) {
         skip_whitespace(text, length, &position);
-        if (position == length) {
-            if (state == AFTER_VALUE && parent == TSC_JSON_NONE) {
-                *count = used;
-                return TSC_OK;
-            }
-            return TSC_ERR_TRUNCATED;
+        if (state == AFTER_VALUE && parent == TSC_JSON_NONE) {
+            if (consumed) *consumed = position;
+            else if (position != length) return TSC_ERR_PROTOCOL;
+            *count = used;
+            return TSC_OK;
         }
+        if (position == length) return TSC_ERR_TRUNCATED;
         char c = text[position];
         if (state == OBJECT_FIRST || state == ARRAY_FIRST) {
             if ((state == OBJECT_FIRST && c == '}') ||
@@ -273,8 +305,12 @@ int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
             continue;
         }
         if (state == AFTER_VALUE) {
-            if (parent == TSC_JSON_NONE)
-                return TSC_ERR_PROTOCOL;
+            /* Only open containers are needed to validate the next value
+             * inside a policy. Reuse completed siblings' token slots. */
+            if (policy != TSC_JSON_NONE) {
+                if (parent >= policy) used = (size_t)parent + 1;
+                else policy = TSC_JSON_NONE;
+            }
             tsc_json_type type = tokens[parent].type;
             if ((type == TSC_JSON_OBJECT && c == '}') ||
                 (type == TSC_JSON_ARRAY && c == ']')) {
@@ -297,6 +333,8 @@ int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
         token->parent = parent;
         token->next = (uint32_t)used;
         if (c == '{' || c == '[') {
+            if (map && c == '[' && policy == TSC_JSON_NONE &&
+                policy_array(text, tokens, parent, index)) policy = index;
             token->type = c == '{' ? TSC_JSON_OBJECT : TSC_JSON_ARRAY;
             token->end = 0;
             ++position;
@@ -327,6 +365,24 @@ int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
             token->end = (uint32_t)position;
         state = AFTER_VALUE;
     }
+}
+
+int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
+                   size_t capacity, size_t *count)
+{
+    return parse_json(text, length, tokens, capacity, count, NULL, 0);
+}
+
+int tsc_json_parse_map(const char *text, size_t length, tsc_json_token *tokens,
+                       size_t capacity, size_t *count)
+{
+    return parse_json(text, length, tokens, capacity, count, NULL, 1);
+}
+
+int tsc_json_parse_value(const char *text, size_t length, tsc_json_token *tokens,
+                         size_t capacity, size_t *count, size_t *consumed)
+{
+    return parse_json(text, length, tokens, capacity, count, consumed, 0);
 }
 
 static int decode_string(const char *text, const tsc_json_token *token,

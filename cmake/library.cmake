@@ -7,7 +7,7 @@ function(tsc_collect_sources output_sources output_includes)
     endif()
     if(TSC_CLIENT)
         list(APPEND sources "${root}/src/client.c" "${root}/src/packet.c"
-            "${root}/src/policy.c")
+            "${root}/src/policy.c" "${root}/src/policy_digest.c")
         file(GLOB control CONFIGURE_DEPENDS "${root}/src/control/*.c")
         file(GLOB wireguard CONFIGURE_DEPENDS "${root}/src/wireguard/*.c")
         list(APPEND sources ${control} ${wireguard}

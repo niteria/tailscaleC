@@ -81,7 +81,7 @@ static int decode_key(uint8_t key[32], const char *s)
 int main(int argc, char **argv)
 {
     connection c = {0};
-    tsc_stream_options options = {5000, 0, NULL, 0};
+    tsc_stream_options options = {.timeout_ms = 5000};
     tsc_derp_event event;
     uint8_t key[32], peer[32], packet[TSC_MAX_DATAGRAM_SIZE];
     uint8_t ping[8] = {1,2,3,4,5,6,7,8};

@@ -16,13 +16,9 @@ typedef enum {
     TSC_JSON_NULL
 } tsc_json_type;
 
-#if TSC_CONTROL_COMPACT_JSON
-typedef uint16_t tsc_json_index;
-#define TSC_JSON_NONE UINT16_MAX
-#else
+/* TS2021 frames carry uint32 lengths, including on constrained profiles. */
 typedef uint32_t tsc_json_index;
 #define TSC_JSON_NONE UINT32_MAX
-#endif
 
 typedef struct {
     tsc_json_index type;
@@ -40,6 +36,18 @@ typedef struct {
  * *count is zero and token storage contents are unspecified. */
 int tsc_json_parse(const char *text, size_t length, tsc_json_token *tokens,
                    size_t capacity, size_t *count);
+/* For projected MapResponses only. Validate policy arrays but retain a
+ * single token for each array, as policy.c decodes their raw byte ranges. */
+int tsc_json_parse_map(const char *text, size_t length, tsc_json_token *tokens,
+                       size_t capacity, size_t *count);
+/* With non-NULL consumed, stop after the first value and optional whitespace.
+ * The caller must validate the following separator or end of input. */
+int tsc_json_parse_value(const char *text, size_t length, tsc_json_token *tokens,
+                         size_t capacity, size_t *count, size_t *consumed);
+
+/* Validate a fragment inside a JSON string. Leave any incomplete UTF-8
+ * sequence or escape at the end for the next chunk. */
+int tsc_json_string_prefix(const char *text, size_t length, size_t *consumed);
 
 /* Lookup helpers return TSC_AGAIN if the member/index is absent. */
 int tsc_json_object_find(const char *text, const tsc_json_token *tokens,

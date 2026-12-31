@@ -34,6 +34,8 @@
 typedef struct {
     int fd;
     int tls_active;
+    int (*idle)(void *user);
+    void *idle_user;
 #if TSC_ENABLE_TLS
     mbedtls_ssl_context tls;
     mbedtls_ssl_config config;
@@ -46,7 +48,7 @@ static uint64_t now_ms(void)
     return tsc_system_monotonic_ms(NULL);
 }
 
-static int wait_ready(int fd, int writing, uint64_t deadline)
+static int wait_ready(stream_impl *impl, int writing, uint64_t deadline)
 {
     for (;;) {
         fd_set descriptors;
@@ -54,16 +56,24 @@ static int wait_ready(int fd, int writing, uint64_t deadline)
         uint64_t now = now_ms();
         uint64_t left = now < deadline ? deadline - now : 0;
         int rc;
+        if (left && impl->idle) {
+            if (impl->idle(impl->idle_user)) return TSC_ERR_TIMEOUT;
+            now = now_ms();
+            left = now < deadline ? deadline - now : 0;
+            if (left > 5) left = 5;
+        }
         FD_ZERO(&descriptors);
-        FD_SET(fd, &descriptors);
+        FD_SET(impl->fd, &descriptors);
         timeout.tv_sec = (long)(left / 1000);
         timeout.tv_usec = (long)(left % 1000) * 1000;
-        rc = select(fd + 1, writing ? NULL : &descriptors,
+        rc = select(impl->fd + 1, writing ? NULL : &descriptors,
                      writing ? &descriptors : NULL, NULL, &timeout);
         if (rc > 0)
             return TSC_OK;
-        if (!rc)
-            return TSC_ERR_TIMEOUT;
+        if (!rc) {
+            if (now_ms() >= deadline) return TSC_ERR_TIMEOUT;
+            continue;
+        }
         if (errno != EINTR)
             return TSC_ERR_IO;
     }
@@ -100,6 +110,25 @@ static int tls_receive(void *user, unsigned char *buffer, size_t length)
         return (int)count;
     return errno == EAGAIN || errno == EWOULDBLOCK ?
                MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
+}
+
+/* Only explicit transport failures are retryable. In particular, do not
+ * turn failed certificate checks, TLS alerts or bad records into outages. */
+static int tls_error(int rc)
+{
+    switch (rc) {
+    case 0: /* Socket EOF without close_notify during a transfer. */
+    case MBEDTLS_ERR_SSL_CONN_EOF:
+    case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+    case MBEDTLS_ERR_NET_CONN_RESET:
+    case MBEDTLS_ERR_NET_SEND_FAILED:
+    case MBEDTLS_ERR_NET_RECV_FAILED:
+        return TSC_ERR_IO;
+    case MBEDTLS_ERR_SSL_TIMEOUT:
+        return TSC_ERR_TIMEOUT;
+    default:
+        return TSC_ERR_PROTOCOL;
+    }
 }
 
 static int start_tls(stream_impl *impl, const char *host,
@@ -156,8 +185,8 @@ static int start_tls(stream_impl *impl, const char *host,
             return TSC_OK;
         }
         if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
-            return TSC_ERR_PROTOCOL;
-        rc = wait_ready(impl->fd, rc == MBEDTLS_ERR_SSL_WANT_WRITE, deadline);
+            return tls_error(rc);
+        rc = wait_ready(impl, rc == MBEDTLS_ERR_SSL_WANT_WRITE, deadline);
         if (rc != TSC_OK)
             return rc;
     }
@@ -202,6 +231,8 @@ static int connect_native(tsc_stream *stream, const struct sockaddr *address,
     if (!impl)
         return TSC_ERR_SPACE;
     impl->fd = -1;
+    impl->idle = options->idle;
+    impl->idle_user = options->idle_user;
 #if TSC_ENABLE_TLS
     mbedtls_ssl_init(&impl->tls);
     mbedtls_ssl_config_init(&impl->config);
@@ -214,10 +245,18 @@ static int connect_native(tsc_stream *stream, const struct sockaddr *address,
     flags = fcntl(impl->fd, F_GETFL, 0);
     if (flags < 0 || fcntl(impl->fd, F_SETFL, flags | O_NONBLOCK) < 0)
         goto fail;
+    if (options->bind_ipv4 && address->sa_family == AF_INET) {
+        struct sockaddr_in local = { 0 };
+        local.sin_len = sizeof(local);
+        local.sin_family = AF_INET;
+        memcpy(&local.sin_addr, options->bind_ipv4, 4);
+        if (bind(impl->fd, (const struct sockaddr *)&local, sizeof(local)) < 0)
+            goto fail;
+    }
     if (connect(impl->fd, address, length) < 0) {
         if (errno != EINPROGRESS && errno != EINTR)
             goto fail;
-        rc = wait_ready(impl->fd, 1, deadline);
+        rc = wait_ready(impl, 1, deadline);
         if (rc != TSC_OK)
             goto fail;
         rc = TSC_ERR_IO;
@@ -344,11 +383,9 @@ static int transfer(tsc_stream *stream, void *buffer, size_t length,
             }
             if (count == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
                 return writing ? TSC_ERR_IO : TSC_OK;
-            /* An underlying EOF without authenticated close_notify is a
-             * truncated TLS stream, not an orderly application EOF. */
             if (count != MBEDTLS_ERR_SSL_WANT_READ &&
                 count != MBEDTLS_ERR_SSL_WANT_WRITE)
-                return TSC_ERR_PROTOCOL;
+                return tls_error((int)count);
             want_write = count == MBEDTLS_ERR_SSL_WANT_WRITE;
         } else
 #endif
@@ -365,7 +402,7 @@ static int transfer(tsc_stream *stream, void *buffer, size_t length,
                 return TSC_ERR_IO;
         }
         {
-            int rc = wait_ready(impl->fd, want_write, deadline);
+            int rc = wait_ready(impl, want_write, deadline);
             if (rc != TSC_OK)
                 return rc;
         }

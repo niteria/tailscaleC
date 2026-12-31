@@ -5,7 +5,8 @@
 #include <string.h>
 
 #if TSC_ENABLE_DISCO
-#define OUT_CAP (TSC_MAX_PEER_ENDPOINTS + 4)
+#define OUT_CAP 16
+#define TEST_PEERS 32
 typedef struct {
     uint8_t packet[TSC_MAX_DATAGRAM_SIZE];
     size_t length;
@@ -62,6 +63,7 @@ static tsc_endpoint endpoint(uint8_t last, uint16_t port) {
 }
 static void initialize(actor *f, uint8_t seed) {
     uint8_t priv[32], node_priv[32];
+    tsc_disco_clear(&f->disco);
     memset(f,0,sizeof(*f)); f->now=1000; f->rng=seed;
     memset(priv,seed,32); memset(node_priv,seed+12,32);
     CHECK(tsc_crypto_x25519_public(f->node,node_priv)==TSC_OK);
@@ -78,6 +80,33 @@ static void fixture(void) {
 static int receive(actor *to, const actor *from, const captured *c) {
     return c->relay ? tsc_disco_receive_relay(&to->disco,from->node,c->packet,c->length) :
         tsc_disco_receive(&to->disco,&from->local,c->packet,c->length);
+}
+static void idle_discovery(void) {
+    fixture();
+    a.disco.callbacks.relay_send=NULL;
+    b.disco.callbacks.relay_send=NULL;
+    a.now=b.now=UINT32_MAX - 10000u;
+    /* Publishing a peer and refreshing the map do not start a sweep. */
+    CHECK(tsc_disco_tick(&a.disco)==TSC_AGAIN && !a.count);
+    CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK);
+    CHECK(tsc_disco_probe(&b.disco,a.node,0)==TSC_OK);
+    /* Both ends answer every heartbeat. Discovery traffic must not extend
+     * its own lifetime, even across a 32-bit millisecond rollover. */
+    for (unsigned elapsed=0;elapsed<120000;elapsed+=5000) {
+        CHECK(a.count==1 && b.count==1);
+        CHECK(receive(&a,&b,&b.out[0])==TSC_OK);
+        CHECK(receive(&b,&a,&a.out[0])==TSC_OK);
+        CHECK(receive(&a,&b,&b.out[1])==TSC_OK);
+        CHECK(receive(&b,&a,&a.out[1])==TSC_OK);
+        a.count=b.count=0;
+        a.now+=5000; b.now+=5000;
+        CHECK(tsc_disco_set_peer(&a.disco,b.node,b.disco.public_key,&b.local,1)==TSC_OK);
+        int expected=elapsed+5000<120000 ? TSC_OK : TSC_AGAIN;
+        CHECK(tsc_disco_tick(&a.disco)==expected);
+        CHECK(tsc_disco_tick(&b.disco)==expected);
+    }
+    CHECK(!a.count && !b.count);
+    CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK && a.count==1);
 }
 static void direct_and_attacks(void) {
     fixture();
@@ -120,11 +149,6 @@ static void direct_and_attacks(void) {
 static void relays(void) {
     fixture();
     CHECK(tsc_disco_probe(&a.disco,b.node,1)==TSC_OK);
-#if TSC_DISCO_MAX_PROBES == 1
-    CHECK(a.count==1 && !a.out[0].relay);
-    a.now+=5000;
-    CHECK(tsc_disco_probe(&a.disco,b.node,1)==TSC_OK);
-#endif
     CHECK(a.count==2 && a.out[1].relay);
     uint8_t wrong[32]={4};
     CHECK(tsc_disco_receive_relay(&b.disco,wrong,a.out[1].packet,a.out[1].length)==TSC_ERR_PROTOCOL);
@@ -132,12 +156,7 @@ static void relays(void) {
     CHECK(receive(&a,&b,&b.out[0])==TSC_OK);
     tsc_endpoint ep;
     CHECK(tsc_disco_endpoint(&a.disco,b.node,&ep)==TSC_AGAIN && a.paths==0);
-#if TSC_DISCO_MAX_PROBES == 1
-    CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK && a.count==3);
-    CHECK(receive(&b,&a,&a.out[2])==TSC_OK && !b.out[1].relay);
-#else
     CHECK(receive(&b,&a,&a.out[0])==TSC_OK && !b.out[1].relay);
-#endif
     CHECK(receive(&a,&b,&b.out[1])==TSC_OK && a.paths==1);
 }
 static void call_me_maybe(void) {
@@ -147,21 +166,40 @@ static void call_me_maybe(void) {
     CHECK(a.count==1 && a.out[0].relay);
     CHECK(tsc_disco_receive(&b.disco,&a.local,a.out[0].packet,a.out[0].length)==TSC_ERR_PROTOCOL);
     CHECK(receive(&b,&a,&a.out[0])==TSC_OK);
-#if TSC_MAX_PEER_ENDPOINTS > 1
     CHECK(b.disco.peers[0].endpoint_count==2);
-#if TSC_DISCO_MAX_PROBES > 1
     CHECK(b.count==2 && tsc_endpoint_equal(&b.out[1].destination,&extra));
-#else
-    CHECK(b.count==1);
-#endif
-#else
-    CHECK(b.disco.peers[0].endpoint_count==1 && b.count==1);
-#endif
-    /* Endpoint announcements beyond the configured limit are rejected. */
-    CHECK(tsc_disco_call_me_maybe(&a.disco,b.node,&extra,TSC_MAX_PEER_ENDPOINTS+1)==TSC_ERR_SPACE);
-    CHECK(tsc_disco_set_peer(&a.disco,b.node,b.disco.public_key,&extra,TSC_MAX_PEER_ENDPOINTS+1)==TSC_ERR_SPACE);
+    CHECK(tsc_disco_call_me_maybe(&a.disco,b.node,&extra,SIZE_MAX)==TSC_ERR_SPACE);
+    CHECK(tsc_disco_set_peer(&a.disco,b.node,b.disco.public_key,&extra,SIZE_MAX)==TSC_ERR_SPACE);
     CHECK(tsc_disco_call_me_maybe(&a.disco,b.node,NULL,0)==TSC_OK);
     CHECK(tsc_disco_receive_relay(&b.disco,a.node,a.out[1].packet,a.out[1].length)==TSC_AGAIN);
+}
+static void many_endpoints(void) {
+    fixture();
+    tsc_endpoint eps[64];
+    for (size_t i=0;i<64;i++) eps[i]=endpoint(3,(uint16_t)(13000+i));
+    CHECK(tsc_disco_set_peer(&a.disco,b.node,b.disco.public_key,eps,64)==TSC_OK);
+    CHECK(a.disco.peers[0].endpoint_count==64 && a.disco.peers[0].endpoints[63].port==13063);
+    /* A map refresh must not restart candidate rotation. */
+    for (size_t i=0;i<64;i+=2) {
+        CHECK(tsc_disco_set_peer(&a.disco,b.node,b.disco.public_key,eps,64)==TSC_OK);
+        CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK && a.count==2);
+        CHECK(a.out[0].destination.port==13000+i && a.out[1].destination.port==13001+i);
+        a.now+=5000; a.count=0;
+    }
+    size_t count=(TSC_MAX_DATAGRAM_SIZE-80)/18;
+    if (count>64) count=64;
+    CHECK(tsc_disco_call_me_maybe(&a.disco,b.node,eps,count)==TSC_OK);
+    CHECK(a.out[0].length==80+count*18);
+    CHECK(receive(&b,&a,&a.out[0])==TSC_OK);
+    CHECK(b.disco.peers[0].endpoint_count==count+1);
+    /* Each fresh announcement replaces the old hints, preserving the
+     * coordinator endpoints and suppressing duplicates. */
+    eps[0]=a.local;
+    b.now+=5000; b.count=0;
+    CHECK(tsc_disco_call_me_maybe(&a.disco,b.node,eps,2)==TSC_OK);
+    CHECK(receive(&b,&a,&a.out[1])==TSC_OK);
+    CHECK(b.disco.peers[0].endpoint_count==2);
+    CHECK(tsc_endpoint_equal(&b.disco.peers[0].endpoints[1],&eps[1]));
 }
 static void identity_and_bounds(void) {
     fixture();
@@ -187,7 +225,7 @@ static void identity_and_bounds(void) {
     CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK);
     uint8_t priv[32]={9}, pub[32]; CHECK(tsc_crypto_x25519_public(pub,priv)==TSC_OK);
     CHECK(tsc_disco_set_peer(&a.disco,b.node,pub,&b.local,1)==TSC_OK);
-    for (size_t i=0;i<TSC_DISCO_MAX_PROBES;++i) CHECK(!a.disco.probes[i].active);
+    for (size_t i=0;i<a.disco.peers[0].probe_count;++i) CHECK(!a.disco.peers[0].probes[i].active);
     CHECK(tsc_disco_remove_peer(&a.disco,b.node)==TSC_OK);
     CHECK(tsc_disco_remove_peer(&a.disco,b.node)==TSC_AGAIN);
     CHECK(tsc_disco_tick(&a.disco)==TSC_AGAIN);
@@ -201,13 +239,13 @@ static void capacities_and_failures(void) {
     CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_ERR_IO);
     a.random_status=0; a.send_status=TSC_AGAIN;
     CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_AGAIN);
-    for (size_t i=0;i<TSC_DISCO_MAX_PROBES;++i) CHECK(!a.disco.probes[i].active);
-    a.send_status=0;
-    for (size_t i=0;i<TSC_DISCO_MAX_PROBES;++i) a.disco.probes[i].active=1;
+    for (size_t i=0;i<a.disco.peers[0].probe_count;++i) CHECK(!a.disco.peers[0].probes[i].active);
+    a.send_status=0; a.disco.probe_window=1;
+    for (size_t i=0;i<a.disco.peers[0].probe_count;++i) a.disco.peers[0].probes[i].active=1;
     CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_ERR_SPACE);
     a.now+=5000;
     CHECK(tsc_disco_probe(&a.disco,b.node,0)==TSC_OK);
-    for (size_t i=1;i<TSC_CLIENT_PEER_SLOTS;++i) {
+    for (size_t i=1;i<TEST_PEERS;++i) {
         uint8_t priv[32]={0},pub[32],node[32]={0};
         priv[1]=(uint8_t)(i+40); node[0]=(uint8_t)(i+1);
         CHECK(tsc_crypto_x25519_public(pub,priv)==TSC_OK);
@@ -215,17 +253,11 @@ static void capacities_and_failures(void) {
     }
     uint8_t priv[32]={99},pub[32],node[32]={99};
     CHECK(tsc_crypto_x25519_public(pub,priv)==TSC_OK);
-    CHECK(tsc_disco_set_peer(&a.disco,node,pub,NULL,0)==TSC_ERR_SPACE);
+    CHECK(tsc_disco_set_peer(&a.disco,node,pub,NULL,0)==TSC_OK);
 }
 static void quota_one(void) {
-#if TSC_DISCO_MAX_PROBES == TSC_CLIENT_PEER_SLOTS
     fixture();
-    for (size_t i=1;i<TSC_CLIENT_PEER_SLOTS;++i) {
-        uint8_t priv[32]={0},pub[32],node[32]={0};
-        priv[1]=(uint8_t)(i+90); node[0]=(uint8_t)(i+10);
-        CHECK(tsc_crypto_x25519_public(pub,priv)==TSC_OK);
-        CHECK(tsc_disco_set_peer(&a.disco,node,pub,NULL,0)==TSC_OK);
-    }
+    a.disco.probe_window=1;
     CHECK(tsc_disco_probe(&a.disco,b.node,1)==TSC_OK);
     CHECK(a.count==1 && !a.out[0].relay);
     a.now+=5000; a.count=0;
@@ -234,24 +266,22 @@ static void quota_one(void) {
     a.now+=5000; a.count=0;
     CHECK(tsc_disco_probe(&a.disco,b.node,1)==TSC_OK);
     CHECK(a.count==1 && !a.out[0].relay);
-#endif
 }
 static void fairness_and_ipv6(void) {
-#if TSC_MAX_PEER_ENDPOINTS > 1 && TSC_DISCO_MAX_PROBES >= 2 * TSC_MAX_PEERS
     fixture();
-    uint8_t nodes[TSC_MAX_PEERS][32];
-    tsc_endpoint eps[TSC_MAX_PEER_ENDPOINTS];
+    uint8_t nodes[TEST_PEERS][32];
+    tsc_endpoint eps[16];
     CHECK(tsc_disco_remove_peer(&a.disco,b.node)==TSC_OK);
-    for (size_t i=0;i<TSC_MAX_PEERS;++i) {
+    for (size_t i=0;i<TEST_PEERS;++i) {
         uint8_t priv[32]={0},pub[32];
         priv[1]=(uint8_t)(i+70); memset(nodes[i],(int)(i+1),32);
         CHECK(tsc_crypto_x25519_public(pub,priv)==TSC_OK);
-        for (size_t j=0;j<TSC_MAX_PEER_ENDPOINTS;++j)
+        for (size_t j=0;j<16;++j)
             eps[j]=endpoint((uint8_t)(i+10),(uint16_t)(13000+j));
-        CHECK(tsc_disco_set_peer(&a.disco,nodes[i],pub,eps,TSC_MAX_PEER_ENDPOINTS)==TSC_OK);
+        CHECK(tsc_disco_set_peer(&a.disco,nodes[i],pub,eps,16)==TSC_OK);
     }
     for (size_t round=0;round<2;++round) {
-        for (size_t i=0;i<TSC_MAX_PEERS;++i) {
+        for (size_t i=0;i<TEST_PEERS;++i) {
             a.count=0;
             CHECK(tsc_disco_probe(&a.disco,nodes[i],1)==TSC_OK);
             CHECK(a.count>=2);
@@ -260,7 +290,6 @@ static void fairness_and_ipv6(void) {
         }
         a.now+=5000;
     }
-#endif
 #if TSC_ENABLE_IPV6
     fixture();
     memset(&a.local,0,sizeof(a.local)); a.local.family=TSC_AF_IPV6;
@@ -300,8 +329,9 @@ static void malformed_sweep(void) {
 #endif
 int main(void) {
 #if TSC_ENABLE_DISCO
-    direct_and_attacks(); relays(); call_me_maybe(); identity_and_bounds();
+    idle_discovery(); many_endpoints(); direct_and_attacks(); relays(); call_me_maybe(); identity_and_bounds();
     capacities_and_failures(); quota_one(); fairness_and_ipv6(); malformed_sweep();
+    tsc_disco_clear(&a.disco); tsc_disco_clear(&b.disco);
     puts("DISCO direct/DERP discovery, identities, replay, capacity and malformed input passed");
     return 0;
 #else

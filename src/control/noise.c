@@ -105,7 +105,7 @@ static int fail(tsc_noise *noise, int result)
     return result;
 }
 
-static int stream_read_exact(tsc_noise *noise, void *buffer, size_t length)
+static int stream_read_exact(tsc_noise *noise, void *buffer, size_t length, int record_start)
 {
     uint8_t *bytes = buffer;
     while (length) {
@@ -113,6 +113,9 @@ static int stream_read_exact(tsc_noise *noise, void *buffer, size_t length)
         int result = tsc_stream_read(noise->stream, bytes, length,
                                      &count, noise->timeout_ms);
         if (result != TSC_OK) return fail(noise, result);
+        /* Only EOF before the next record header is an orderly transport
+         * close. A partial header or body remains a truncated record. */
+        if (!count && record_start && bytes == buffer) return fail(noise, TSC_ERR_IO);
         if (!count || count > length) return fail(noise, TSC_ERR_TRUNCATED);
         bytes += count;
         length -= count;
@@ -196,11 +199,11 @@ int tsc_noise_handshake_finish(tsc_noise *noise)
     int result;
     if (!noise || !noise->stream || noise->failed || noise->ready)
         return TSC_ERR_ARGUMENT;
-    result = stream_read_exact(noise, response, 3);
+    result = stream_read_exact(noise, response, 3, 1);
     if (result != TSC_OK) return result;
     if (response[0] != 2 || response[1] != 0 || response[2] != 48)
         return fail(noise, TSC_ERR_PROTOCOL);
-    result = stream_read_exact(noise, response + 3, 48);
+    result = stream_read_exact(noise, response + 3, 48, 0);
     if (result != TSC_OK) return result;
     hash_mix(noise->hash, response + 3, 32);
     result = mix_dh(noise, noise->ephemeral_private, response + 3, key);
@@ -258,13 +261,13 @@ int tsc_noise_read(tsc_noise *noise, void *data, size_t capacity, size_t *length
     while (noise->rx_offset == noise->rx_length) {
         uint8_t header[3], nonce[12];
         size_t count;
-        int result = stream_read_exact(noise, header, 3);
+        int result = stream_read_exact(noise, header, 3, 1);
         if (result != TSC_OK) return result;
         count = ((size_t)header[1] << 8) | header[2];
         if (header[0] != 4 || count < 16 || count > TSC_NOISE_RECORD_SIZE - 3 ||
               noise->rx_nonce == UINT64_MAX)
             return fail(noise, TSC_ERR_PROTOCOL);
-        result = stream_read_exact(noise, noise->rx_buffer, count);
+        result = stream_read_exact(noise, noise->rx_buffer, count, 0);
         if (result != TSC_OK) return result;
         make_nonce(nonce, noise->rx_nonce++);
         result = tsc_crypto_chacha20poly1305_decrypt(noise->rx_key, nonce,

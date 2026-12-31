@@ -1,4 +1,5 @@
 #include "project.h"
+#include "grow.h"
 #include <string.h>
 
 enum { SKIP, KEEP, ROOT, NODE, PEERS, PEERS_CHANGED, CAP_MAP };
@@ -6,10 +7,27 @@ enum { FIRST, KEY, COLON, VALUE, AFTER };
 
 static int emit(tsc_json_project *p, const char *s, size_t n)
 {
-    if (p->used >= p->capacity || n >= p->capacity - p->used)
-        return p->error = TSC_ERR_SPACE;
+    if (n >= SIZE_MAX - p->used) return p->error = TSC_ERR_SPACE;
+    size_t needed = p->used + n + 1;
+    if (needed > p->capacity) {
+        if (!p->owned) return p->error = TSC_ERR_SPACE;
+        char *out = tsc_control_grow(p->output, &p->capacity, needed, 1);
+        if (!out) return p->error = TSC_ERR_SPACE;
+        p->output = out;
+    }
     memcpy(p->output + p->used, s, n);
     p->used += n;
+    return TSC_OK;
+}
+static int append_scalar(tsc_json_project *p, unsigned char c)
+{
+    if (p->scalar_length == p->scalar_capacity) {
+        if (p->scalar_length == SIZE_MAX) return p->error = TSC_ERR_SPACE;
+        char *text = tsc_control_grow(p->text, &p->scalar_capacity, p->scalar_length + 1, 1);
+        if (!text) return p->error = TSC_ERR_SPACE;
+        p->text = text;
+    }
+    p->text[p->scalar_length++] = (char)c;
     return TSC_OK;
 }
 static int space(unsigned char c)
@@ -41,6 +59,28 @@ static unsigned field_context(unsigned parent, const char *name)
     return SKIP;
 }
 
+/* Even a fully escaped spelling of our longest ASCII key fits in this
+ * much space. Longer keys can only matter inside verbatim policy/DERP
+ * subtrees. Flush complete characters and keep an opening quote followed
+ * by an incomplete escape or UTF-8 character for the next chunk. */
+#define STRING_CHUNK (6 * (sizeof(TSC_DISABLE_HYBRID_CAP) - 1) + 2)
+static int flush_string(tsc_json_project *p)
+{
+    size_t consumed;
+    int r = tsc_json_string_prefix(p->text + 1, p->scalar_length - 1, &consumed);
+    if (r) return p->error = r;
+    int keep = p->key ? p->frames[p->depth - 1].context == KEEP : p->selected != SKIP;
+    if (keep) {
+        if (p->key && !p->streamed && p->frames[p->depth - 1].emitted &&
+            emit(p, ",", 1)) return p->error;
+        if (emit(p, p->text + p->streamed, consumed + 1 - p->streamed)) return p->error;
+    }
+    p->streamed = 1;
+    p->scalar_length -= consumed;
+    memmove(p->text + 1, p->text + 1 + consumed, p->scalar_length - 1);
+    return TSC_OK;
+}
+
 static int finish_scalar(tsc_json_project *p)
 {
     tsc_json_token token;
@@ -48,15 +88,17 @@ static int finish_scalar(tsc_json_project *p)
     int r = tsc_json_parse(p->text, p->scalar_length, &token, 1, &count);
     if (r) return p->error = r;
     if (p->key) {
-        char name[64];
+        char name[sizeof(TSC_DISABLE_HYBRID_CAP)];
         size_t length;
         if (token.type != TSC_JSON_STRING || !p->depth)
             return p->error = TSC_ERR_PROTOCOL;
         unsigned parent = p->frames[p->depth - 1].context;
-        r = tsc_json_string_copy(p->text, &token, name, sizeof(name), &length);
         unsigned child = parent == KEEP ? KEEP : SKIP;
-        if (!r && strlen(name) == length) child = field_context(parent, name);
-        else if (r != TSC_ERR_SPACE && r != TSC_OK) return p->error = r;
+        if (!p->streamed && parent != KEEP && parent != SKIP) {
+            r = tsc_json_string_copy(p->text, &token, name, sizeof(name), &length);
+            if (!r && strlen(name) == length) child = field_context(parent, name);
+            else if (r != TSC_ERR_SPACE && r != TSC_OK) return p->error = r;
+        }
         if (parent == ROOT && (child == PEERS || child == PEERS_CHANGED)) {
             unsigned bit = child == PEERS ? 1u : 2u;
             if (p->peer_arrays_seen & bit) child = SKIP;
@@ -65,15 +107,19 @@ static int finish_scalar(tsc_json_project *p)
         p->frames[p->depth - 1].child = (unsigned char)child;
         p->frames[p->depth - 1].state = COLON;
         if (child != SKIP) {
-            if (p->frames[p->depth - 1].emitted && emit(p, ",", 1)) return p->error;
-            if (emit(p, p->text, p->scalar_length) || emit(p, ":", 1)) return p->error;
+            if (!p->streamed && p->frames[p->depth - 1].emitted && emit(p, ",", 1))
+                return p->error;
+            if (emit(p, p->text + p->streamed, p->scalar_length - p->streamed) ||
+                emit(p, ":", 1)) return p->error;
             p->frames[p->depth - 1].emitted = 1;
         }
     } else {
-        if (p->selected != SKIP && emit(p, p->text, p->scalar_length)) return p->error;
+        if (p->selected != SKIP &&
+            emit(p, p->text + p->streamed, p->scalar_length - p->streamed))
+            return p->error;
         if (!p->depth) p->complete = 1;
     }
-    p->scalar = 0;
+    p->scalar = p->streamed = 0;
     p->scalar_length = 0;
     return TSC_OK;
 }
@@ -83,9 +129,18 @@ void tsc_json_project_init(tsc_json_project *p, char *out, size_t capacity)
     memset(p, 0, sizeof(*p));
     p->output = out;
     p->capacity = capacity;
-    if (!out || !capacity) p->error = TSC_ERR_ARGUMENT;
+    p->owned = !out;
+    if ((!out) != (!capacity)) p->error = TSC_ERR_ARGUMENT;
     /* Do not touch output until input arrives: a sequential transport may
      * share its request storage with the response destination. */
+}
+
+void tsc_json_project_clear(tsc_json_project *p)
+{
+    if (p->owned) free(p->output);
+    free(p->frames);
+    free(p->text);
+    memset(p, 0, sizeof(*p));
 }
 
 int tsc_json_project_feed(void *user, const void *bytes, size_t length)
@@ -101,20 +156,20 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
                 if (finish_scalar(p)) return p->error;
                 continue;
             }
-            if (p->scalar_length == sizeof(p->text)) return p->error = TSC_ERR_SPACE;
-            p->text[p->scalar_length++] = (char)c;
+            if (append_scalar(p, c)) return p->error;
             ++i;
             if (p->scalar == 1) {
                 if (p->escaped) p->escaped = 0;
                 else if (c == '\\') p->escaped = 1;
                 else if (c == '"' && finish_scalar(p)) return p->error;
+                if (p->scalar_length >= STRING_CHUNK && flush_string(p)) return p->error;
             }
             continue;
         }
         if (space(c)) { ++i; continue; }
         if (!p->depth && p->complete) return p->error = TSC_ERR_PROTOCOL;
         if (p->depth) {
-            unsigned d = p->depth - 1;
+            size_t d = p->depth - 1;
             unsigned state = p->frames[d].state, type = p->frames[d].type;
             if (state == FIRST || state == AFTER) {
                 if ((type == '{' && c == '}') || (type == '[' && c == ']')) {
@@ -145,7 +200,7 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
             if (state == KEY) {
                 if (c != '"') return p->error = TSC_ERR_PROTOCOL;
                 p->key = 1; p->scalar = 1; p->escaped = 0;
-                p->text[0] = '"'; p->scalar_length = 1;
+                if (append_scalar(p, c)) return p->error;
                 ++i;
                 continue;
             }
@@ -162,7 +217,7 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
             return p->error = TSC_ERR_PROTOCOL;
         unsigned context = ROOT;
         if (p->depth) {
-            unsigned d = p->depth - 1;
+            size_t d = p->depth - 1;
             context = p->frames[d].type == '{' ? p->frames[d].child :
                 (p->frames[d].context == PEERS || p->frames[d].context == PEERS_CHANGED) ? NODE : p->frames[d].context;
             if (p->peer_handler && (p->frames[d].context == PEERS || p->frames[d].context == PEERS_CHANGED) && c == '{') {
@@ -179,13 +234,18 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
         } else if (p->started) return p->error = TSC_ERR_PROTOCOL;
         p->started = 1;
         if (c == '{' || c == '[') {
-            if (p->depth == sizeof(p->frames) / sizeof(p->frames[0])) return p->error = TSC_ERR_SPACE;
+            if (p->depth == p->frame_capacity) {
+                tsc_project_frame *frames = tsc_control_grow(p->frames,
+                    &p->frame_capacity, p->depth + 1, sizeof(*frames));
+                if (!frames) return p->error = TSC_ERR_SPACE;
+                p->frames = frames;
+            }
             if ((context == ROOT || context == NODE || context == CAP_MAP) && c != '{')
                 context = KEEP;
             if ((context == PEERS || context == PEERS_CHANGED) && c != '[') context = KEEP;
             if (p->peer_depth == p->depth + 1) p->peer_start = p->used;
             if (context != SKIP && emit(p, (const char *)&input[i], 1)) return p->error;
-            unsigned d = p->depth++;
+            size_t d = p->depth++;
             p->frames[d].type = c;
             p->frames[d].state = FIRST;
             p->frames[d].context = (unsigned char)context;
@@ -195,8 +255,7 @@ int tsc_json_project_feed(void *user, const void *bytes, size_t length)
             p->key = 0; p->escaped = 0;
             p->selected = context;
             p->scalar = c == '"' ? 1 : 2;
-            p->text[0] = (char)c;
-            p->scalar_length = 1;
+            if (append_scalar(p, c)) return p->error;
         }
         ++i;
     }

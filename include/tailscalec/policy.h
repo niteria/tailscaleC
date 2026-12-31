@@ -7,26 +7,6 @@
 extern "C" {
 #endif
 
-#ifndef TSC_MAX_FILTER_RULES
-#define TSC_MAX_FILTER_RULES 32
-#endif
-#ifndef TSC_MAX_FILTER_SOURCES
-#define TSC_MAX_FILTER_SOURCES 8
-#endif
-#ifndef TSC_MAX_FILTER_DESTINATIONS
-#define TSC_MAX_FILTER_DESTINATIONS 8
-#endif
-
-#if TSC_MAX_FILTER_RULES < 1 || TSC_MAX_FILTER_RULES > 65535
-#error "TSC_MAX_FILTER_RULES must be between 1 and 65535"
-#endif
-#if TSC_MAX_FILTER_SOURCES < 1 || TSC_MAX_FILTER_SOURCES > 255
-#error "TSC_MAX_FILTER_SOURCES must be between 1 and 255"
-#endif
-#if TSC_MAX_FILTER_DESTINATIONS < 1 || TSC_MAX_FILTER_DESTINATIONS > 255
-#error "TSC_MAX_FILTER_DESTINATIONS must be between 1 and 255"
-#endif
-
 typedef struct {
     uint8_t address[TSC_ENABLE_IPV6 ? 16 : 4];
     uint8_t end_address[TSC_ENABLE_IPV6 ? 16 : 4];
@@ -42,27 +22,40 @@ typedef struct {
 } tsc_policy_destination;
 
 typedef struct {
-    tsc_policy_prefix sources[TSC_MAX_FILTER_SOURCES];
-    tsc_policy_destination destinations[TSC_MAX_FILTER_DESTINATIONS];
+    tsc_policy_prefix *sources; /* Sorted, disjoint inclusive ranges or "*". */
+    tsc_policy_destination *destinations;
     uint8_t protocols[32]; /* 256-bit IP protocol set. */
-    uint8_t source_count;
-    uint8_t destination_count;
+    size_t source_count;
+    size_t destination_count;
 } tsc_policy_rule;
 
-/* Fixed capacity, no heap allocation. Initialize to {0} for deny-all. */
+/* Initialize to {0} (deny-all). Each policy owns its arrays. Do not copy
+ * or modify parsed policies. Release with tsc_policy_clear() when done. */
 typedef struct {
-    tsc_policy_rule rules[TSC_MAX_FILTER_RULES];
-    uint16_t rule_count;
+    tsc_policy_rule *rules;
+    size_t rule_count;
+    size_t rule_capacity;
+    size_t unsupported_rule_count; /* Ignored capability rules. */
 } tsc_policy;
+
+/* Release all storage and reset to deny-all. Safe to repeat. */
+void tsc_policy_clear(tsc_policy *policy);
+
+/* Hash the compiled policy contents, excluding pointers and spare capacity.
+ * Requires the SHA-256 platform hook. */
+int tsc_policy_digest(const tsc_policy *policy, uint8_t out[32]);
 
 /* Read the PacketFilter ARRAY itself, not the enclosing MapResponse.
  * Supports SrcIPs (addresses, CIDR prefixes, inclusive IP ranges or "*"),
  * DstPorts with inclusive
  * Ports.First/Last, and IPProto. An absent/empty IPProto selects TCP, UDP and
  * ICMP. An empty or null array denies everything. All failures clear policy,
- * including syntax, unsupported constructs, or configured capacity limits.
- * JSON escapes in ASCII strings are supported. Legacy nonempty SrcBits/Bits,
- * capability rules and unknown fields fail closed. IPv6 syntax is validated
+ * including syntax, unsupported constructs, or allocation failures.
+ * JSON escapes in ASCII strings are supported. Nonempty CapGrant or a cap:
+ * source suppresses that entire rule, including any DstPorts. No capability
+ * grants are applied. Other network rules still apply. Rules without sources
+ * or destinations use no storage. Legacy nonempty SrcBits/Bits and unknown
+ * fields reject the entire policy. IPv6 syntax is validated
  * in every build; IPv6 entries never match when TSC_ENABLE_IPV6 is disabled.
  * json must not overlap policy. */
 int tsc_policy_parse_json(tsc_policy *policy, const uint8_t *json, size_t length);

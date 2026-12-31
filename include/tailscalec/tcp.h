@@ -9,10 +9,6 @@ extern "C" {
 
 #if TSC_APP_TCP
 
-#ifndef TSC_MAX_TCP_LISTENERS
-#define TSC_MAX_TCP_LISTENERS 2
-#endif
-
 typedef struct tsc_tcp tsc_tcp;
 typedef unsigned tsc_tcp_handle;
 
@@ -36,26 +32,20 @@ typedef enum {
     TSC_TCP_FAILED
 } tsc_tcp_state;
 
-/* Private storage is public solely to allow static allocation without malloc.
- * Do not modify any field. Handles remain valid until tsc_tcp_close(). */
+/* Private fields. Only the stack itself needs caller-provided storage.
+ * Handles stay valid across table growth until close or unlisten. */
 typedef struct {
-    void *pcb;
-    tsc_tcp *owner;
-    tsc_endpoint remote;
-    size_t head, length;
-    int error;
-    tsc_tcp_handle listener;
-    uint8_t state, pending, write_closed;
-    uint8_t receive[TSC_TCP_RECEIVE_BUFFER];
-} tsc_tcp_connection_storage;
+    struct tsc_tcp_slot *slots;
+    size_t capacity;
+    tsc_tcp_handle free_head;
+} tsc_tcp_table;
 
 struct tsc_tcp {
     tsc_tcp_config config;
     uint64_t timer_ms;
     int initialized, rng_failed, in_call;
     uint8_t output[TSC_MAX_DATAGRAM_SIZE];
-    void *listeners[TSC_MAX_TCP_LISTENERS];
-    tsc_tcp_connection_storage connections[TSC_MAX_TCP_CONNECTIONS];
+    tsc_tcp_table listeners, connections;
 };
 
 /* One stack may be initialized at a time, independent of native/ESP-IDF lwIP.

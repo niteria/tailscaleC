@@ -6,8 +6,8 @@ Go runtime, separate `tailscaled` process, TUN device or root requirement.
 
 The library implements authenticated coordination, WireGuard transport
 (including Tailscale's hybrid post-quantum handshake), application UDP, optional application TCP, peer discovery, STUN and a DERP
-protocol engine. Compile-time switches remove optional modules, and explicit
-capacities bound protocol storage. This is a new implementation with substantial
+protocol engine. Compile-time switches remove optional modules. Peer directories,
+packet filters and application connections grow with demand. This is a new implementation with substantial
 automated testing, not an independently audited replacement for the full
 Tailscale client.
 
@@ -35,12 +35,9 @@ Select a header when configuring CMake, or edit [`config.h`](config.h):
 #define TSC_ENABLE_STUN  0
 #define TSC_ENABLE_IPV6  0
 
-#define TSC_MAX_PEERS             8
-#define TSC_MAX_UDP_PORTS         4
+#define TSC_MAX_SESSIONS         8 /* default active session cache */
 #define TSC_MAX_DATAGRAM_SIZE  1536
 #define TSC_MTU               1280
-#define TSC_CONTROL_RESPONSE_SIZE 32768
-#define TSC_CONTROL_JSON_TOKENS    1024
 ```
 
 This resembles [`profiles/client_lan.h`](profiles/client_lan.h): a client for
@@ -51,7 +48,7 @@ application advertises an underlying UDP endpoint reachable by its peers.
 | --- | --- |
 | [`profiles/full.h`](profiles/full.h) | Client, application UDP/TCP, TLS, DISCO, DERP, STUN, outer IPv6, hybrid post-quantum handshakes |
 | [`profiles/client_lan.h`](profiles/client_lan.h) | Client, application UDP, TLS, DISCO, direct IPv4 paths |
-| [`profiles/embedded_udp.h`](profiles/embedded_udp.h) | LAN UDP client with 2 peers, smaller policy/map bounds and no application TCP |
+| [`profiles/embedded_udp.h`](profiles/embedded_udp.h) | LAN UDP client with a two-session cache and no application TCP |
 | [`profiles/openbeken.h`](profiles/openbeken.h) | IPv4 native-stack port: streamed dynamic peer directory, bounded authenticated-session cache, compact endpoint storage |
 | [`profiles/client_plain.h`](profiles/client_plain.h) | Small direct UDP client with Noise; no TLS, DISCO, STUN or DERP |
 | [`profiles/tcp_only.h`](profiles/tcp_only.h) | Small IPv4 client with application TCP and TLS; application UDP/DISCO/STUN/DERP excluded |
@@ -186,7 +183,7 @@ The example requires owner-only permissions on its identity file. Omit the auth
 key on later starts once that identity is registered.
 
 For application TCP, see [`tailnet_tcp.c`](examples/posix/tailnet_tcp.c) and the
-[TCP integration notes](src/tcp/README.md). Its bounded private lwIP instance is
+[TCP integration notes](src/tcp/README.md). Its private lwIP instance is
 independent of host sockets and ESP-IDF's native lwIP. Only one application TCP
 stack may be initialized per process/firmware.
 
@@ -201,17 +198,16 @@ idf.py set-target esp32s3
 idf.py build
 ```
 
-ESP32-S3 applications with PSRAM can opt into `TSC_TCP_EXTERNAL_RAM=1` in their
-shared configuration and enable `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y`.
-This places the private TCP heap and packet pools in external BSS, preserving
-internal RAM for task stacks and native peripheral/DMA allocations. It does not
-change native ESP-IDF lwIP. The optional TCP sources use per-source private
+The optional private TCP engine allocates connection and packet storage
+from the C heap. On ESP-IDF, configure the default allocator to use PSRAM
+where appropriate. Keep room for Wi-Fi, task stacks and DMA buffers.
+The optional TCP sources use per-source private
 include paths on the owning component, including with PlatformIO's ESP-IDF
 frontend.
 
 The control client accepts the initial peer list in either `Peers` (Headscale)
 or `PeersChanged` (Tailscale) on each freshly opened map stream. The authenticated
-map exposes bounded DERP regions/nodes and the local DNS name. Set
+map exposes DERP regions, nodes and the local DNS name. Set
 `tsc_client_config.preferred_derp` when an application manages a home relay;
 legacy `DERP` magic endpoints and modern `HomeDERP` peer fields are decoded.
 Applications still own TLS streams, relay reconnects and STUN advertisement.
@@ -285,34 +281,31 @@ too. Use Headscale 0.29.8 or later with hybrid-capable clients.
 
 ## Memory and supported scope
 
-Packet engines use caller-owned, bounded state. For example, the underlying
-UDP adapter owns `TSC_MAX_DATAGRAM_SIZE + 1` receive bytes, the client owns
-several packet buffers and per-peer WireGuard/discovery state, and the TCP
-engine uses fixed pools and bounded connection buffers. Reducing peers, policy
-rules, endpoints, ports and queue sizes changes real storage costs.
+Size the client for three different populations.
 
-The control client's context size is reported by `tsc_control_memory_size()`.
-The full profile retains bounded response bytes, JSON tokens, Noise record
-buffers and current/staging maps. The small-memory OpenBeken profile streams
-peer records into a dynamically sized, bounded directory, reuses one decoded
-map and allocates temporary coordination scratch only during join/refresh.
-Oversized maps, policies and frames return defined errors rather than silently
-truncating access rules. Directory/history storage, scratch, OS sockets, TLS,
-crypto providers and resolver calls have additional allocation/stack costs;
-compile-time limits are not a complete firmware RAM guarantee.
+* **Tailnet members.** The coordinator determines which members are visible
+  to a node. Use grants and tags to restrict visibility on small devices.
+* **Visible peers.** A refresh stages a complete new directory while the
+  previous directory remains usable. Peer names, endpoints, DERP nodes,
+  filter rules and address ranges have no configured count ceiling.
+  Temporary JSON, indexes and both map generations contribute to peak RAM.
+* **Active sessions.** Set `tsc_client_config.session_capacity` before init.
+  Zero selects the build default `TSC_MAX_SESSIONS`. The client allocates
+  this many resident WireGuard slots plus a slot to authenticate candidates.
+  Eviction frees a slot while preserving replay history for mapped identities.
+  Sockets, reply flows and TCP buffers have separate allocation costs.
 
-Inspect object/context sizes for the configuration you actually built:
+The host suite streams a synthetic 100,000-peer map through Noise and HTTP/2,
+installs a policy with 100,000 sources, and exercises encrypted traffic to the
+last entry of a 100,000-peer directory. These tests run separately. They do
+not imply 100,000 simultaneous sessions or that the directory fits on an MCU.
+For example, the public node keys alone occupy 3.2 MB at that size.
+Refreshes still transfer full maps, so bandwidth also scales with visibility.
 
-```sh
-./build-full/memory-report
-```
-
-As a measured example, the ESP32-S3 UDP lab's constrained configuration used
-about 9.6 KiB for its client object and 50 KiB for its control context, with
-roughly 650 KiB of firmware and no PSRAM. See the
-[example's measurements](examples/esp32_tailnet/README.md) for its configuration.
-These figures exclude much of ESP-IDF's runtime RAM and are not the full
-profile's budget.
+Run `./build-full/memory-report` to see object sizes and the initial scratch
+allocation. Measure peak heap and stack on the intended platform, including
+TLS, resolver, packet buffers and the largest expected refresh. Treat
+`TSC_ERR_SPACE` as a failed operation. A partial replacement is never published.
 
 Current boundaries:
 
@@ -321,9 +314,14 @@ Current boundaries:
 - No MagicDNS resolver, exit node, subnet router, Tailscale SSH, Tailnet Lock,
   OS interface configuration or complete desktop-client feature set.
 - Map updates are caller-scheduled full refreshes through `maintain` or
-  `refresh_map`. A failed refresh disables application traffic until a
-  successful refresh or rejoin; known key expiry is also enforced locally.
-- Packet-filter support is deliberately bounded; unsupported constructs fail
+  `refresh_map`. The default is to disable traffic on refresh failure.
+  With a monotonic clock, set `max_stale_ms` above your refresh interval
+  to permit temporary outages and staging allocation failures. This is the
+  maximum age since the last successful map, including time spent retrying.
+  Use `tsc_client_rejoin` to reconnect. Invalid policies, authentication
+  failures, known revocations and key expiry still disable traffic.
+- Rules with capability sources or nonempty capability grants are skipped
+  in full and counted in `unsupported_rule_count`. Malformed policies fail
   closed. See [`policy.h`](include/tailscalec/policy.h).
 - DERP is a protocol engine with a caller-provided stream, deadlines and relay
   hooks. STUN probing and public endpoint advertisement are caller-managed.

@@ -1,4 +1,4 @@
-# Optional bounded TCP engine
+# Optional TCP engine
 
 `TSC_APP_TCP=1` enables an independent IPv4 TCP engine based on lwIP 2.2.1
 (`STABLE-2_2_1_RELEASE`, commit `77dcd25a72509eb83f72b033d219b1d40cd8eb95`).
@@ -18,10 +18,9 @@ the same event loop and call `tsc_tcp_poll` at least every 250 ms. Input and
 output callbacks consume/copy packets synchronously; output must not recursively
 call input or any other TCP API.
 
-The CMake helper `tcp.cmake` creates an isolated OBJECT target. Only this target
-sees the vendored headers. It inherits the owning target's compile definitions
-and options, and its objects are included in the main library. ESP-IDF network
-code continues to use ESP-IDF's own lwIP. All compiled vendor exports are
+The CMake helper `tcp.cmake` adds the TCP sources to the owning target. Only
+these sources see the vendored headers. ESP-IDF network code continues to use
+ESP-IDF's own lwIP. All compiled vendor exports are
 prefixed `tsc_lwip_`, and no native sockets or native lwIP netifs are modified.
 
 ## Bounds and restrictions
@@ -30,22 +29,23 @@ prefixed `tsc_lwip_`, and no native sockets or native lwIP netifs are modified.
   `TSC_ERR_SPACE`. Destroy releases all PCBs and permits reinitialization.
 - IPv4 only. The outer transport may use either address family supported by the
   rest of the library. No IP fragmentation/reassembly is enabled.
-- All APIs run from one caller task/thread. No worker threads, syscalls, or
-  application heap allocations are used by this engine.
-- `TSC_MAX_TCP_CONNECTIONS` bounds application connections, including pending
-  accepts. Listeners are bounded separately by `TSC_MAX_TCP_LISTENERS`.
-- `TSC_TCP_SEND_BUFFER` bounds queued TCP payload per PCB; it must be at least
-  1072 bytes. `TSC_TCP_RECEIVE_BUFFER` bounds each connection's application ring
-  and advertised receive window; it must be 536..65535 bytes. Send buffer must
-  also fit 65535 bytes. The fixed MSS is 536 bytes.
-- lwIP uses its **fixed internal arena and static pools**, never libc malloc.
-  The arena is `connections * (send_buffer + 1024) + 4096` bytes. TCP PCB and
-  segment pools, packet buffers, the output scratch packet, and receive rings
-  consume additional bounded RAM. Out-of-order packets have a two-pbuf and
-  receive-window limit per connection. Pool exhaustion drops/refuses packets
-  and relies on normal TCP retransmission/backpressure.
-- Resource limits do not reserve one pool slice for each peer: a busy peer can
-  temporarily exhaust shared pools. No per-peer fairness guarantee is provided.
+- All APIs run from one caller task/thread. The engine starts no worker threads.
+- The C heap supplies listener and connection objects, receive rings, TCP
+  control blocks, segments and packet buffers on demand. Each listener has a
+  FIFO of completed handshakes awaiting accept. The queue grows with demand
+  without an 8-bit backlog count. Applications should drain it regularly.
+- The handle tables grow geometrically and reuse free slots. Only indexes
+  move when the tables grow, so lwIP callbacks keep valid addresses. Closing
+  a handle releases its object. Destroy frees both tables and all remaining
+  objects. No per-peer memory reservation or fairness guarantee is provided.
+- Listener and connection counts depend on available memory, TCP addresses
+  and representable handles. Allocation failures during listen or connect
+  return `TSC_ERR_SPACE`. Inbound handshakes can be dropped or reset when
+  storage is exhausted. An application can retry sends after `TSC_AGAIN`.
+- `TSC_TCP_SEND_BUFFER` bounds queued TCP payload per PCB and must fit at least
+  two segments. `TSC_TCP_RECEIVE_BUFFER` sizes each receive ring and advertised
+  window, and bounds out-of-order bytes. Both settings must fit 65535 bytes.
+  `TSC_TCP_MSS` defaults to 536 bytes.
 - `connect` is asynchronous; inspect state before writing. `send` and `receive`
   can transfer partial buffers. `TSC_AGAIN` means retry after processing input
   and timers. A successful receive of zero bytes means EOF.
@@ -81,7 +81,8 @@ also emit `__odr_asan.tsc_lwip_*`).
 
 ## Tests
 
-`tests/test_tcp.c` exercises argument/resource bounds and repeated lifecycle,
+`tests/test_tcp.c` exercises argument validation, handle table growth and reuse,
+queued accepts across the former 255-entry limit on POSIX, repeated lifecycle,
 independently encoded TCP packets and checksum rejection, a manually implemented
 wire peer (including 32-bit sequence wrap), graceful FIN handling and deferred
 close after TIME_WAIT expiration, and two independent processes exchanging

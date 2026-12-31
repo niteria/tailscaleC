@@ -6,6 +6,19 @@
 
 #if TSC_ENABLE_CLIENT
 
+#if TSC_APP_UDP
+/* Inject allocation failures only into the client. The packet adapter,
+ * coordinator and protocol backends continue to use their normal heaps. */
+static int fail_flow_alloc, fail_index_alloc, fail_bind_alloc;
+#define malloc(n) (fail_flow_alloc ? NULL : malloc(n))
+#define calloc(n, size) (fail_index_alloc ? NULL : calloc(n, size))
+#define realloc(ptr, n) (fail_bind_alloc ? NULL : realloc(ptr, n))
+#include "../src/client.c"
+#undef malloc
+#undef calloc
+#undef realloc
+#endif
+
 #define QUEUE_SIZE 64
 #ifndef TEST_NODES
 #define TEST_NODES 2
@@ -24,7 +37,7 @@ typedef struct {
     tsc_endpoint outer;
     queued_packet queue[QUEUE_SIZE];
     tsc_control_map map;
-    int join_error, poll_error;
+    int join_error, poll_error, send_error;
     unsigned tx_count;
     uint64_t last_map;
 } adapter;
@@ -34,7 +47,7 @@ static network net;
 static tsc_client clients[TEST_NODES];
 static tsc_identity identities[TEST_NODES];
 static unsigned received[TEST_NODES];
-#if TSC_APP_UDP && TSC_MAX_UDP_PORTS >= 2
+#if TSC_APP_UDP
 static tsc_udp sockets[2], denied, unsolicited;
 static unsigned denied_received;
 #endif
@@ -58,6 +71,11 @@ int tsc_control_poll(tsc_control *control)
     node->last_map = node->network->now;
     ++node->map.generation;
     return TSC_OK;
+}
+int tsc_control_reconnect(tsc_control *control, const char *auth_key)
+{
+    (void)auth_key;
+    return tsc_control_poll(control);
 }
 int tsc_control_expire(tsc_control *control)
 {
@@ -119,6 +137,7 @@ static int send_packet(void *user, const tsc_endpoint *to,
         CHECK(memcmp((const uint8_t *)packet + offset, payload,
                        sizeof(payload) - 1) != 0);
     ++source->tx_count;
+    if (source->send_error) return source->send_error;
     for (i = 0; i < TEST_NODES; ++i) {
         adapter *target = &source->network->nodes[i];
         queued_packet *slot;
@@ -172,7 +191,7 @@ static int timestamp(void *user, uint8_t bytes[12])
     return TSC_OK;
 }
 
-#if TSC_APP_UDP && TSC_MAX_UDP_PORTS >= 2
+#if TSC_APP_UDP
 static void receive_udp(void *user, tsc_udp *socket, const tsc_endpoint *source,
                           const void *data, size_t length)
 {
@@ -214,7 +233,31 @@ static void initialize_client(size_t index)
     config.platform.random_bytes = random_bytes;
     config.tai64n_now = timestamp;
     config.clock_user = node;
+    tsc_endpoint local[64];
+    uint8_t types[64];
+    for (size_t i = 0; i < 64; ++i) {
+        local[i] = node->outer;
+        local[i].port = (uint16_t)(44000 + i);
+        types[i] = 2;
+    }
+    config.endpoints = local;
+    config.endpoint_types = types;
+    config.endpoint_count = 64;
     CHECK(tsc_client_init(&clients[index], &config) == TSC_OK);
+    tsc_client *client = &clients[index];
+    local[63].port = 0;
+    types[63] = 0;
+    CHECK(client->control_config.endpoint_count == 64);
+    CHECK(client->control_config.endpoints[63].port == 44063);
+    CHECK(client->control_config.endpoint_types[63] == 2);
+    CHECK(tsc_client_set_endpoints(client, local, SIZE_MAX) == TSC_ERR_SPACE);
+    CHECK(tsc_client_set_endpoints(client, local, 64) == TSC_ERR_ARGUMENT);
+    CHECK(client->control_config.endpoint_count == 64);
+    CHECK(tsc_client_set_endpoints(client, client->endpoints + 1, 63) == TSC_OK);
+    CHECK(client->control_config.endpoints[0].port == 44001);
+    CHECK(client->control_config.endpoint_types[62] == 1);
+    CHECK(tsc_client_set_endpoints(client, NULL, 0) == TSC_OK);
+    CHECK(!client->control_config.endpoint_count);
     CHECK(tsc_client_address(&clients[index], &node->outer) == TSC_AGAIN);
 }
 
@@ -226,15 +269,17 @@ static void configure(void)
     size_t i, other;
     memset(&net, 0, sizeof(net));
     memset(clients, 0, sizeof(clients));
-    net.now = 100000;
+    /* Exercise the flow burst across a 32-bit millisecond rollover. */
+    net.now = UINT32_MAX - 185000u;
     for (i = 0; i < 2; ++i) CHECK(tsc_identity_generate(&identities[i]) == TSC_OK);
     for (i = 0; i < 2; ++i) {
         adapter *node = &net.nodes[i];
-#if TSC_CONTROL_DYNAMIC_PEERS
         node->map.peers = calloc(1, sizeof(*node->map.peers));
         CHECK(node->map.peers != NULL);
-#endif
+        node->map.peer_capacity = 1;
         tsc_control_peer *peer = &node->map.peers[0];
+        peer->endpoints = calloc(1, sizeof(*peer->endpoints));
+        CHECK(peer->endpoints != NULL);
         node->network = &net;
         node->index = i;
         node->outer.family = TSC_AF_IPV4;
@@ -267,6 +312,17 @@ static void configure(void)
     }
 }
 
+static void cleanup(void)
+{
+    for (size_t i = 0; i < 2; ++i) {
+        tsc_client_close(&clients[i]);
+        tsc_control_map *map = &net.nodes[i].map;
+        tsc_policy_clear(&map->policy);
+        free(map->peers[0].endpoints);
+        free(map->peers);
+    }
+}
+
 static void send_raw_from_server(const uint8_t src[4], uint16_t source_port,
                                    uint16_t destination_port, int corrupt)
 {
@@ -282,15 +338,19 @@ static void send_raw_from_server(const uint8_t src[4], uint16_t source_port,
                          encrypted_length) == TSC_OK);
 }
 
-#if TSC_APP_UDP && TSC_MAX_UDP_PORTS >= 2
+#if TSC_APP_UDP
 int main(void)
 {
     tsc_endpoint destination = { .family = TSC_AF_IPV4, .port = 32123 };
-    tsc_udp extras[TSC_MAX_UDP_PORTS] = {{0}};
+    static tsc_udp extras[UINT16_MAX - 49152u];
     unsigned attempt;
     size_t i;
     int rc = TSC_AGAIN;
     configure();
+    fail_bind_alloc = 1;
+    CHECK(tsc_udp_open(&clients[0], &sockets[0], 0, receive_udp, NULL) == TSC_ERR_SPACE);
+    CHECK(!sockets[0].client && !clients[0].udp_count);
+    fail_bind_alloc = 0;
     CHECK(tsc_udp_open(&clients[0], &sockets[0], 0, receive_udp, (void *)(uintptr_t)0) == TSC_OK);
     CHECK(sockets[0].port >= 49152);
     CHECK(tsc_udp_open(&clients[1], &sockets[1], 32123, receive_udp, (void *)(uintptr_t)1) == TSC_OK);
@@ -392,22 +452,109 @@ int main(void)
         pump();
         CHECK(received[0] == 3 && denied_received == 0);
     }
-    /* Revoking a policy drops old reverse-flow exceptions. */
-    net.nodes[0].map.policy.rule_count = 1;
-    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
-    send_raw_from_server(clients[1].ipv4, 32123, sockets[0].port, 0);
+    /* A failed transmission must not open a new reverse-flow exception. */
+    net.nodes[0].send_error = TSC_AGAIN;
+    destination.port = 5432;
+    CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_AGAIN);
+    net.nodes[0].send_error = 0;
+    send_raw_from_server(clients[1].ipv4, destination.port, sockets[0].port, 0);
     pump();
     CHECK(received[0] == 3);
+    /* Five source ports and 20,000 destinations per port. Keep the oldest
+     * tuple live throughout the burst, then deliver its delayed reply. */
+    for (i = 0; i < 100000; ++i) {
+        uint8_t bytes[TSC_MTU];
+        size_t used;
+        destination.port = (uint16_t)(10000 + i % 20000);
+        CHECK(tsc_packet_udp_encode(clients[0].ipv4, destination.address,
+              (uint16_t)(sockets[0].port + i / 20000), destination.port, payload,
+              sizeof(payload) - 1, 1, bytes, sizeof(bytes), &used) == TSC_OK);
+        CHECK(tsc_client_send_ip(&clients[0], bytes, used) == TSC_OK);
+        CHECK(tsc_client_poll(&clients[1]) >= 0);
+        if (!(i % 20)) ++net.now;
+    }
+    send_raw_from_server(clients[1].ipv4, 10000, sockets[0].port, 0);
+    pump();
+    CHECK(received[0] == 4);
+    /* Poll alone frees idle storage. An expired reply cannot reopen it. */
+    CHECK(clients[0].flow_count >= 100000);
+    net.now += 30000;
+    pump();
+    CHECK(!clients[0].flow_count && !clients[0].flows);
+    send_raw_from_server(clients[1].ipv4, 10000, sockets[0].port, 0);
+    pump();
+    CHECK(received[0] == 4);
+    /* Neither a failed flow allocation nor a failed index growth may send
+     * an application datagram. Existing tuples require no allocations. */
+    {
+        unsigned tx = net.nodes[0].tx_count;
+        fail_flow_alloc = 1;
+        CHECK(tsc_udp_send(&unsolicited, &destination, payload, sizeof(payload) - 1) == TSC_ERR_SPACE);
+        fail_flow_alloc = 0;
+        fail_index_alloc = 1;
+        CHECK(tsc_udp_send(&unsolicited, &destination, payload, sizeof(payload) - 1) == TSC_ERR_SPACE);
+        fail_index_alloc = 0;
+        CHECK(net.nodes[0].tx_count == tx && !clients[0].flow_count);
+    }
+    /* Closing and rebinding the same port cannot inherit the old tuple. */
+    CHECK(tsc_udp_send(&unsolicited, &destination, payload, sizeof(payload) - 1) == TSC_OK);
+    tsc_udp_close(&unsolicited);
+    CHECK(!clients[0].flow_count && !clients[0].flows);
+    CHECK(tsc_udp_open(&clients[0], &unsolicited, 32125, receive_denied, NULL) == TSC_OK);
+    send_raw_from_server(clients[1].ipv4, destination.port, unsolicited.port, 0);
+    pump();
+    CHECK(denied_received == 0);
+    CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_OK);
+    CHECK(clients[0].flow_count == 1);
+    fail_flow_alloc = 1;
+    CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_OK);
+    fail_flow_alloc = 0;
+    CHECK(clients[0].flow_count == 1);
+    /* A map refresh keeps a live tuple only while its remote address
+     * belongs to the same identity. Changing it back cannot revive it. */
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    CHECK(clients[0].flow_count == 1);
+    ++net.nodes[0].map.peers[0].ipv4[3];
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    --net.nodes[0].map.peers[0].ipv4[3];
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    CHECK(!clients[0].flow_count && !clients[0].flows);
+    send_raw_from_server(clients[1].ipv4, destination.port, sockets[0].port, 0);
+    pump();
+    CHECK(received[0] == 4);
+    CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_OK);
+    CHECK(clients[0].flow_count == 1);
+    /* Revoking a policy drops old reverse-flow exceptions. */
+    {
+        static const uint8_t changed[] = "[{\"SrcIPs\":[\"*\"],\"DstPorts\":[{\"IP\":\"*\","
+            "\"Ports\":{\"First\":80,\"Last\":80}}],\"IPProto\":[6]}]";
+        CHECK(tsc_policy_parse_json(&net.nodes[0].map.policy,
+                                    changed, sizeof(changed) - 1) == TSC_OK);
+    }
+    CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
+    CHECK(!clients[0].flow_count && !clients[0].flows);
+    send_raw_from_server(clients[1].ipv4, destination.port, sockets[0].port, 0);
+    pump();
+    CHECK(received[0] == 4);
     net.nodes[0].poll_error = TSC_ERR_PROTOCOL;
     CHECK(tsc_client_refresh_map(&clients[0]) == TSC_ERR_PROTOCOL);
     CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_AGAIN);
     net.nodes[0].poll_error = 0;
     CHECK(tsc_client_refresh_map(&clients[0]) == TSC_OK);
-    /* Fixed port limits, duplicate binding, close and reuse. */
+    /* Grow well past the old bind limit without losing existing bindings. */
     CHECK(tsc_udp_open(&clients[0], &extras[0], sockets[0].port, NULL, NULL) == TSC_ERR_ARGUMENT);
-    for (i = 2; i < TSC_MAX_UDP_PORTS; ++i)
-        CHECK(tsc_udp_open(&clients[0], &extras[i - 2], 0, NULL, NULL) == TSC_OK);
-    CHECK(tsc_udp_open(&clients[0], &extras[TSC_MAX_UDP_PORTS - 1], 0, NULL, NULL) == TSC_ERR_SPACE);
+    for (i = 0; i < sizeof(extras) / sizeof(*extras); ++i)
+        CHECK(tsc_udp_open(&clients[0], &extras[i], 0, NULL, NULL) == TSC_OK);
+    {
+        tsc_udp extra = {0};
+        uint16_t freed = extras[500].port;
+        CHECK(tsc_udp_open(&clients[0], &extra, 0, NULL, NULL) == TSC_ERR_SPACE);
+        tsc_udp_close(&extras[500]);
+        CHECK(tsc_udp_open(&clients[0], &extras[500], 0, NULL, NULL) == TSC_OK);
+        CHECK(extras[500].port == freed);
+        CHECK(tsc_udp_open(&clients[0], &extra, 4096, NULL, NULL) == TSC_OK);
+        tsc_udp_close(&extra);
+    }
     tsc_udp_close(&unsolicited);
     CHECK(!unsolicited.client);
     CHECK(tsc_udp_open(&clients[0], &unsolicited, 32125, NULL, NULL) == TSC_OK);
@@ -436,8 +583,8 @@ int main(void)
     CHECK(tsc_client_poll(&clients[0]) == TSC_ERR_PROTOCOL);
     CHECK(!clients[0].allow_traffic);
     CHECK(tsc_udp_send(&sockets[0], &destination, payload, sizeof(payload) - 1) == TSC_AGAIN);
-    tsc_client_close(&clients[0]);
-    tsc_client_close(&clients[1]);
+    cleanup();
+    for (i = 0; i < sizeof(extras) / sizeof(*extras); ++i) CHECK(!extras[i].client);
     CHECK(!sockets[0].client && !sockets[1].client && !unsolicited.client && !denied.client);
     for (i = 0; i < sizeof(clients); ++i) CHECK(((const uint8_t *)clients)[i] == 0);
     puts("client tests passed");
@@ -521,10 +668,15 @@ int main(void)
     CHECK(tsc_client_refresh_map(&clients[1]) == TSC_ERR_PROTOCOL);
     CHECK(tsc_client_send_ip(&clients[0], packet, 40) == TSC_OK);
     pump(); CHECK(tcp_received == 1);
-    tsc_client_close(&clients[0]); tsc_client_close(&clients[1]);
-#if TSC_CONTROL_DYNAMIC_PEERS
-    free(net.nodes[0].map.peers); free(net.nodes[1].map.peers);
-#endif
+    /* Native sockets use the same flow index. TCP outlives both UDP tuples. */
+    CHECK(clients[0].flow_count == 3);
+    net.now += 30000;
+    CHECK(tsc_client_poll(&clients[0]) >= 0);
+    CHECK(clients[0].flow_count == 1);
+    net.now += 90000;
+    CHECK(tsc_client_poll(&clients[0]) >= 0);
+    CHECK(!clients[0].flow_count && !clients[0].flows);
+    cleanup();
     puts("native IP hook tests passed (UDP, TCP, policy and forged source rejection)");
     return 0;
 }

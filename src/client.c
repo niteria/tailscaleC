@@ -9,17 +9,11 @@
 
 #define TSC_CLIENT_RECEIVE_BUDGET 16u
 
-#if TSC_SESSION_CACHE
 typedef struct tsc_peer_history {
-    uint8_t key[32], timestamp[12];
-#if TSC_ENABLE_DISCO
-    uint8_t disco_key[32], shared_key[32];
-    unsigned shared_valid;
-#endif
+    uint8_t key[32], timestamp[12], ipv4[4];
     uint64_t last_initiation_rx;
 } tsc_peer_history;
 static tsc_wg_peer *cached_resolve(void *, tsc_wg *, const uint8_t[32]);
-#endif
 
 static int nonzero(const uint8_t *bytes, size_t length)
 {
@@ -71,25 +65,18 @@ static int wg_timestamp(void *user, uint8_t timestamp[12])
 static size_t peer_by_key(const tsc_client *client, const uint8_t key[32])
 {
     size_t i;
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
+    for (i = 0; i < client->wireguard.peer_capacity; ++i)
         if (client->peers[i].active &&
             memcmp(client->peers[i].public_key, key, 32) == 0) return i;
-    return TSC_CLIENT_PEER_SLOTS;
+    return client->wireguard.peer_capacity;
 }
 
-int tsc_client_set_peer_endpoint(tsc_client *client, const uint8_t node_key[32],
-                                  const tsc_endpoint *endpoint)
+static void set_endpoint(tsc_client *client, size_t i, const tsc_endpoint *endpoint)
 {
-    size_t i;
-    if (!client || !client->initialized || !node_key || !valid_endpoint(endpoint))
-        return TSC_ERR_ARGUMENT;
-    i = peer_by_key(client, node_key);
-    if (i == TSC_CLIENT_PEER_SLOTS) return TSC_ERR_ARGUMENT;
     client->peers[i].endpoint = *endpoint;
     client->peers[i].has_endpoint = 1;
     client->peers[i].endpoint_millis = wg_now(client);
     if (!client->wg_peers[i].active) client->peers[i].initiate_pending = 1;
-    return TSC_OK;
 }
 
 #if TSC_ENABLE_DISCO
@@ -97,7 +84,9 @@ static void disco_path(void *user, const uint8_t key[32],
                         const tsc_endpoint *endpoint, uint32_t rtt)
 {
     (void)rtt;
-    (void)tsc_client_set_peer_endpoint(user, key, endpoint);
+    tsc_client *client = user;
+    size_t i = peer_by_key(client, key);
+    if (i < client->wireguard.peer_capacity) set_endpoint(client, i, endpoint);
 }
 
 static int disco_relay(void *user, const uint8_t key[32],
@@ -109,6 +98,37 @@ static int disco_relay(void *user, const uint8_t key[32],
 }
 #endif
 
+static int update_local_endpoints(tsc_client *client, const tsc_endpoint *endpoints,
+                                  const uint8_t *types, size_t count)
+{
+    if (!endpoints && count) return TSC_ERR_ARGUMENT;
+    if (count > SIZE_MAX / sizeof(*endpoints)) return TSC_ERR_SPACE;
+    for (size_t i = 0; i < count; ++i)
+        if (!valid_endpoint(&endpoints[i]) || (types && types[i] > 5)) return TSC_ERR_ARGUMENT;
+    tsc_endpoint *copy = count ? malloc(count * sizeof(*copy)) : NULL;
+    uint8_t *kinds = count ? malloc(count) : NULL;
+    int rc = TSC_OK;
+    if (count && (!copy || !kinds)) rc = TSC_ERR_SPACE;
+    if (rc == TSC_OK && client->control.implementation)
+        rc = tsc_control_set_endpoints_typed(&client->control, endpoints, types, count);
+    if (rc != TSC_OK) {
+        free(copy);
+        free(kinds);
+        return rc;
+    }
+    if (count) {
+        memcpy(copy, endpoints, count * sizeof(*copy));
+        if (types) memcpy(kinds, types, count);
+        else memset(kinds, 1, count);
+    }
+    free(client->endpoints);
+    free(client->endpoint_types);
+    client->control_config.endpoints = client->endpoints = copy;
+    client->control_config.endpoint_types = client->endpoint_types = kinds;
+    client->control_config.endpoint_count = client->endpoint_count = count;
+    return TSC_OK;
+}
+
 int tsc_client_init(tsc_client *client, const tsc_client_config *config)
 {
     tsc_wg_hooks hooks;
@@ -117,14 +137,11 @@ int tsc_client_init(tsc_client *client, const tsc_client_config *config)
         !config->hostname || !config->platform.udp_send ||
         !config->platform.udp_receive || !config->platform.monotonic_ms ||
         !config->platform.random_bytes || !config->tai64n_now ||
-        config->endpoint_count > TSC_CONTROL_MAX_ENDPOINTS ||
         (!config->endpoints && config->endpoint_count) ||
         !nonzero(config->identity->machine_private, 32) ||
         !nonzero(config->identity->node_private, 32) ||
         !nonzero(config->identity->disco_private, 32) || client->initialized)
         return TSC_ERR_ARGUMENT;
-    for (size_t i = 0; i < config->endpoint_count; ++i)
-        if (config->endpoint_types && config->endpoint_types[i] > 5) return TSC_ERR_ARGUMENT;
     memset(client, 0, sizeof(*client));
     client->identity = *config->identity;
     client->platform = config->platform;
@@ -133,12 +150,9 @@ int tsc_client_init(tsc_client *client, const tsc_client_config *config)
     client->relay_send = config->relay_send;
     client->relay_user = config->relay_user;
     client->next_port = 49152;
-    client->endpoint_count = config->endpoint_count;
-    for (size_t i = 0; i < config->endpoint_count; ++i)
-        client->endpoint_types[i] = config->endpoint_types ? config->endpoint_types[i] : 1;
-    if (config->endpoint_count)
-        memcpy(client->endpoints, config->endpoints,
-                 config->endpoint_count * sizeof(*config->endpoints));
+    rc = update_local_endpoints(client, config->endpoints, config->endpoint_types,
+                                config->endpoint_count);
+    if (rc != TSC_OK) goto fail;
     client->control_config.url = config->control_url;
     client->control_config.auth_key = config->auth_key;
     if (config->server_public_key) {
@@ -148,11 +162,12 @@ int tsc_client_init(tsc_client *client, const tsc_client_config *config)
     client->control_config.hostname = config->hostname;
     client->control_config.ca_pem = config->ca_pem;
     client->control_config.ca_pem_length = config->ca_pem_length;
+    client->control_config.idle = config->idle;
+    client->control_config.idle_user = config->idle_user;
+    client->control_config.bind_ipv4 = config->bind_ipv4;
+    client->control_config.max_stale_ms = config->max_stale_ms;
     client->control_config.timeout_ms = config->control_timeout_ms;
     client->control_config.platform = &client->platform;
-    client->control_config.endpoints = client->endpoints;
-    client->control_config.endpoint_types = client->endpoint_types;
-    client->control_config.endpoint_count = client->endpoint_count;
     client->control_config.preferred_derp = config->preferred_derp;
     memcpy(client->control_config.machine_private_key,
              client->identity.machine_private, 32);
@@ -165,12 +180,18 @@ int tsc_client_init(tsc_client *client, const tsc_client_config *config)
     hooks.random_bytes = wg_random;
     hooks.monotonic_ms = wg_now;
     hooks.tai64n_now = wg_timestamp;
-    rc = tsc_wg_init(&client->wireguard, client->wg_peers, TSC_CLIENT_PEER_SLOTS,
+    client->session_capacity = config->session_capacity ? config->session_capacity : TSC_MAX_SESSIONS;
+    rc = TSC_ERR_SPACE;
+    if (client->session_capacity >= SIZE_MAX / sizeof(*client->wg_peers) ||
+        client->session_capacity >= SIZE_MAX / sizeof(*client->peers)) goto fail;
+    size_t slots = client->session_capacity + 1;
+    client->wg_peers = calloc(slots, sizeof(*client->wg_peers));
+    client->peers = calloc(slots, sizeof(*client->peers));
+    if (!client->wg_peers || !client->peers) goto fail;
+    rc = tsc_wg_init(&client->wireguard, client->wg_peers, slots,
                       client->identity.node_private, &hooks);
     if (rc != TSC_OK) goto fail;
-#if TSC_SESSION_CACHE
     client->wireguard.resolve_peer = cached_resolve;
-#endif
 #if TSC_ENABLE_DISCO
     {
         tsc_disco_callbacks callbacks = {0};
@@ -186,25 +207,293 @@ int tsc_client_init(tsc_client *client, const tsc_client_config *config)
     client->initialized = 1;
     return TSC_OK;
 fail:
+    tsc_wg_destroy(&client->wireguard);
+    free(client->wg_peers);
+    free(client->peers);
+    free(client->endpoints);
+    free(client->endpoint_types);
     tsc_crypto_zero(client, sizeof(*client));
     return rc;
 }
 
-static void forget_peer_flows(tsc_client *client, const uint8_t address[4])
+/* Each protocol has one idle timeout. Refreshing a tuple moves it to the
+ * tail of its queue, so expiration visits only idle entries. The separate
+ * hash index handles lookups in either direction. */
+struct tsc_client_flow {
+    uint64_t expires_ms;
+    tsc_client_flow *chain, *older, *newer;
+    uint8_t remote[4], protocol;
+    uint16_t local_port, remote_port;
+};
+
+static size_t flow_hash(const tsc_client_flow *flow, size_t capacity)
 {
-    size_t i;
-    for (i = 0; i < TSC_MAX_FLOWS; ++i)
-        if (client->flows[i].active &&
-            memcmp(client->flows[i].remote, address, 4) == 0)
-            memset(&client->flows[i], 0, sizeof(client->flows[i]));
+    uint32_t hash = flow->protocol;
+    for (size_t i = 0; i < 4; ++i)
+        hash = (hash ^ flow->remote[i]) * UINT32_C(16777619);
+    hash ^= (uint32_t)flow->local_port << 16 | flow->remote_port;
+    hash = (hash ^ (hash >> 16)) * UINT32_C(0x7feb352d);
+    return (hash ^ (hash >> 15)) & (capacity - 1);
+}
+
+static int resize_flows(tsc_client *client, size_t capacity)
+{
+    tsc_client_flow **buckets = NULL;
+    if (capacity) {
+        if (capacity > SIZE_MAX / sizeof(*buckets)) return TSC_ERR_SPACE;
+        buckets = calloc(capacity, sizeof(*buckets));
+        if (!buckets) return TSC_ERR_SPACE;
+        for (size_t q = 0; q < 2; ++q) {
+            for (tsc_client_flow *f = client->oldest[q]; f; f = f->newer) {
+                size_t bucket = flow_hash(f, capacity);
+                f->chain = buckets[bucket];
+                buckets[bucket] = f;
+            }
+        }
+    }
+    free(client->flows);
+    client->flows = buckets;
+    client->flow_capacity = capacity;
+    return TSC_OK;
+}
+
+static void clear_flows(tsc_client *client)
+{
+    for (size_t q = 0; q < 2; ++q) {
+        while (client->oldest[q]) {
+            tsc_client_flow *flow = client->oldest[q];
+            client->oldest[q] = flow->newer;
+            free(flow);
+        }
+        client->newest[q] = NULL;
+    }
+    client->flow_count = 0;
+    (void)resize_flows(client, 0);
+}
+
+static void unlink_idle(tsc_client *client, tsc_client_flow *flow)
+{
+    size_t q = flow->protocol == 17;
+    if (flow->older) flow->older->newer = flow->newer;
+    else client->oldest[q] = flow->newer;
+    if (flow->newer) flow->newer->older = flow->older;
+    else client->newest[q] = flow->older;
+}
+
+static void remove_flow(tsc_client *client, tsc_client_flow *flow)
+{
+    size_t bucket = flow_hash(flow, client->flow_capacity);
+    tsc_client_flow **link = &client->flows[bucket];
+    while (*link != flow) link = &(*link)->chain;
+    *link = flow->chain;
+    unlink_idle(client, flow);
+    free(flow);
+    if (!--client->flow_count) (void)resize_flows(client, 0);
+    else if (client->flow_count == client->flow_capacity / 4)
+        (void)resize_flows(client, client->flow_capacity / 2);
+}
+
+static void expire_flows(tsc_client *client, uint64_t now)
+{
+    for (size_t q = 0; q < 2; ++q)
+        while (client->oldest[q] && client->oldest[q]->expires_ms <= now)
+            remove_flow(client, client->oldest[q]);
+}
+
+/* A generation owns sorted views into the control map. Never read old view
+ * pointers after the controller has replaced or compacted the peer array. */
+typedef struct {
+    const tsc_control_peer *peer;
+    const tsc_control_endpoint *address;
+} endpoint_route;
+
+typedef struct tsc_peer_directory {
+    const tsc_control_peer **nodes, **addresses;
+    size_t count, address_count;
+#if TSC_ENABLE_DISCO
+    const tsc_control_peer **discos;
+    size_t disco_count;
+#endif
+    endpoint_route *routes;
+    size_t route_count;
+    tsc_peer_history **history;
+} tsc_peer_directory;
+
+static void directory_free(tsc_peer_directory *d)
+{
+    if (!d) return;
+    if (d->history) for (size_t i = 0; i < d->count; ++i) {
+        if (!d->history[i]) continue;
+        tsc_crypto_zero(d->history[i], sizeof(*d->history[i]));
+        free(d->history[i]);
+    }
+    free(d->history);
+    free(d->nodes);
+    free(d->addresses);
+#if TSC_ENABLE_DISCO
+    free(d->discos);
+#endif
+    free(d->routes);
+    free(d);
+}
+
+#define PEER_COMPARE(name, field) \
+    static int name(const void *a, const void *b) { \
+        const tsc_control_peer *left = *(const tsc_control_peer *const *)a; \
+        const tsc_control_peer *right = *(const tsc_control_peer *const *)b; \
+        return memcmp(left->field, right->field, sizeof(left->field)); \
+    }
+PEER_COMPARE(by_node, public_key)
+PEER_COMPARE(by_address, ipv4)
+#if TSC_ENABLE_DISCO
+PEER_COMPARE(by_disco, disco_key)
+#endif
+#undef PEER_COMPARE
+
+static int by_endpoint(const void *a, const void *b)
+{
+    tsc_endpoint x = tsc_control_endpoint_load(((const endpoint_route *)a)->address);
+    tsc_endpoint y = tsc_control_endpoint_load(((const endpoint_route *)b)->address);
+    if (x.family != y.family) return x.family < y.family ? -1 : 1;
+    if (x.port != y.port) return x.port < y.port ? -1 : 1;
+    if (x.family == TSC_AF_IPV6 && x.scope_id != y.scope_id)
+        return x.scope_id < y.scope_id ? -1 : 1;
+    return memcmp(x.address, y.address, x.family == TSC_AF_IPV4 ? 4 : 16);
+}
+
+static int sort_unique(const tsc_control_peer **entries, size_t count,
+                       int (*compare)(const void *, const void *))
+{
+    if (count < 2) return 1;
+    qsort(entries, count, sizeof(*entries), compare);
+    for (size_t i = 1; i < count; ++i)
+        if (!compare(entries + i - 1, entries + i)) return 0;
+    return 1;
+}
+
+static const tsc_control_peer *find_peer(const tsc_control_peer **entries, size_t count,
+                                         size_t offset, const uint8_t *key, size_t length)
+{
+    size_t lo = 0;
+    while (lo < count) {
+        size_t mid = lo + (count - lo) / 2;
+        int cmp = memcmp(key, (const uint8_t *)entries[mid] + offset, length);
+        if (!cmp) return entries[mid];
+        if (cmp < 0) count = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+static const tsc_control_peer *node_lookup(const tsc_peer_directory *d, const uint8_t key[32])
+{
+    return find_peer(d->nodes, d->count, offsetof(tsc_control_peer, public_key), key, 32);
 }
 
 static const tsc_control_peer *mapped_key(const tsc_client *client, const uint8_t key[32])
 {
-    const tsc_control_map *map = tsc_control_get_map(&client->control);
-    if (map) for (size_t i = 0; i < map->peer_count; ++i)
-        if (!memcmp(map->peers[i].public_key, key, 32)) return &map->peers[i];
-    return NULL;
+    return node_lookup(client->directory, key);
+}
+
+static int directory_build(tsc_client *c, const tsc_control_map *map)
+{
+    size_t endpoints = 0;
+    if (map->peer_count && !map->peers) return TSC_ERR_PROTOCOL;
+    if (map->peer_count > SIZE_MAX / sizeof(*map->peers)) return TSC_ERR_SPACE;
+    for (size_t i = 0; i < map->peer_count; ++i) {
+        const tsc_control_peer *p = &map->peers[i];
+        if (!nonzero(p->public_key, 32) || !memcmp(p->public_key, c->wireguard.public_key, 32) ||
+            (p->has_ipv4 && !memcmp(p->ipv4, map->ipv4, 4)) ||
+            (p->endpoint_count && !p->endpoints)) return TSC_ERR_PROTOCOL;
+        if (p->endpoint_count > SIZE_MAX / sizeof(endpoint_route) - endpoints)
+            return TSC_ERR_SPACE;
+        endpoints += p->endpoint_count;
+    }
+    tsc_peer_directory *d = calloc(1, sizeof(*d));
+    if (!d) return TSC_ERR_SPACE;
+    d->count = map->peer_count;
+    if (d->count) {
+        d->nodes = malloc(d->count * sizeof(*d->nodes));
+        d->addresses = malloc(d->count * sizeof(*d->addresses));
+        d->history = calloc(d->count, sizeof(*d->history));
+        if (!d->nodes || !d->addresses || !d->history) goto oom;
+#if TSC_ENABLE_DISCO
+        d->discos = malloc(d->count * sizeof(*d->discos));
+        if (!d->discos) goto oom;
+#endif
+    }
+    if (endpoints) {
+        d->routes = malloc(endpoints * sizeof(*d->routes));
+        if (!d->routes) goto oom;
+    }
+    for (size_t i = 0; i < d->count; ++i) {
+        const tsc_control_peer *p = &map->peers[i];
+        d->nodes[i] = p;
+        if (p->has_ipv4) d->addresses[d->address_count++] = p;
+#if TSC_ENABLE_DISCO
+        if (nonzero(p->disco_key, 32)) d->discos[d->disco_count++] = p;
+#endif
+        for (size_t j = 0; j < p->endpoint_count; ++j) {
+            tsc_endpoint ep = tsc_control_endpoint_load(&p->endpoints[j]);
+            if (valid_endpoint(&ep))
+                d->routes[d->route_count++] = (endpoint_route){p, &p->endpoints[j]};
+        }
+    }
+    if (!sort_unique(d->nodes, d->count, by_node) ||
+        !sort_unique(d->addresses, d->address_count, by_address)) {
+        directory_free(d);
+        return TSC_ERR_PROTOCOL;
+    }
+#if TSC_ENABLE_DISCO
+    /* Ambiguous discovery keys disable only those discovery paths. Node
+     * identities and addresses remain usable for authenticated traffic. */
+    if (d->disco_count > 1) {
+        qsort(d->discos, d->disco_count, sizeof(*d->discos), by_disco);
+        size_t used = 0;
+        for (size_t i = 0; i < d->disco_count;) {
+            size_t j = i + 1;
+            while (j < d->disco_count && !by_disco(d->discos + i, d->discos + j)) ++j;
+            if (j == i + 1) d->discos[used++] = d->discos[i];
+            i = j;
+        }
+        d->disco_count = used;
+    }
+#endif
+    if (d->route_count > 1)
+        qsort(d->routes, d->route_count, sizeof(*d->routes), by_endpoint);
+
+    /* Only contacted identities have replay state. Move it by public key,
+     * including identities no longer occupying a session slot. */
+    c->history_count = 0;
+    if (c->directory) for (size_t i = 0; i < c->directory->count; ++i) {
+        tsc_peer_history *h = c->directory->history[i];
+        if (!h) continue;
+        const tsc_control_peer *p = node_lookup(d, h->key);
+        if (!p) continue;
+        d->history[p - map->peers] = h;
+        c->directory->history[i] = NULL;
+        ++c->history_count;
+    }
+    /* Prune each reverse flow once. Keep only addresses still owned by
+     * the same identity, including flows of recently evicted peers. */
+    for (size_t q = 0; q < 2; ++q) {
+        tsc_client_flow *next;
+        for (tsc_client_flow *f = c->oldest[q]; f; f = next) {
+            next = f->newer;
+            const tsc_control_peer *p = find_peer(d->addresses, d->address_count,
+                offsetof(tsc_control_peer, ipv4), f->remote, 4);
+            tsc_peer_history *h = p ? d->history[p - map->peers] : NULL;
+            if (!h || memcmp(h->ipv4, f->remote, 4)) remove_flow(c, f);
+        }
+    }
+    for (size_t i = 0; i < d->count; ++i)
+        if (d->history[i]) memcpy(d->history[i]->ipv4, map->peers[i].ipv4, 4);
+    directory_free(c->directory);
+    c->directory = d;
+    return TSC_OK;
+oom:
+    directory_free(d);
+    return TSC_ERR_SPACE;
 }
 
 /* Installs a mapped peer's key and handshake kind into a WireGuard slot. */
@@ -222,295 +511,247 @@ static void fill_peer(tsc_client_peer *target, const tsc_control_peer *source)
     target->has_ipv4 = source->has_ipv4;
     memcpy(target->public_key, source->public_key, 32);
     memcpy(target->ipv4, source->ipv4, 4);
-    target->candidate_count = 0;
-    for (size_t j = 0; j < source->endpoint_count; ++j) {
-        tsc_endpoint ep = tsc_control_endpoint_load(&source->endpoints[j]);
-        if (valid_endpoint(&ep)) target->candidates[target->candidate_count++] = ep;
-    }
+    target->candidate_count = source->endpoint_count;
 }
 
-#if TSC_SESSION_CACHE
-#define PROBATION_SLOT TSC_MAX_SESSIONS
-static tsc_peer_history *history_key(tsc_client *c, const uint8_t key[32])
-{
-    for (size_t i = 0; i < c->history_count; ++i)
-        if (!memcmp(c->history[i].key, key, 32)) return &c->history[i];
-    return NULL;
-}
 static void remember_handshake(tsc_client *c, size_t slot)
 {
     tsc_wg_peer *p = &c->wg_peers[slot];
-    tsc_peer_history *h = p->valid ? history_key(c, p->public_key) : NULL;
+    tsc_peer_history *h = c->peers[slot].history;
     if (h && memcmp(p->greatest_timestamp, h->timestamp, 12) > 0) {
         memcpy(h->timestamp, p->greatest_timestamp, 12);
         h->last_initiation_rx = p->last_initiation_rx;
     }
 }
-static int history_sync(tsc_client *c, const tsc_control_map *map)
+
+static void clear_slot(tsc_client *c, size_t slot)
 {
-    for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) remember_handshake(c, i);
-    tsc_peer_history *next = map->peer_count ? calloc(map->peer_count, sizeof(*next)) : NULL;
-    if (map->peer_count && !next) return TSC_ERR_SPACE;
-    for (size_t i = 0; i < map->peer_count; ++i) {
-        const tsc_control_peer *p = &map->peers[i];
-        tsc_peer_history *old = history_key(c, p->public_key);
-        if (old) next[i] = *old;
-        memcpy(next[i].key, p->public_key, 32);
 #if TSC_ENABLE_DISCO
-        if (memcmp(next[i].disco_key, p->disco_key, 32)) {
-            next[i].shared_valid = 0;
-            tsc_crypto_zero(next[i].shared_key, 32);
-            memcpy(next[i].disco_key, p->disco_key, 32);
-        }
-#endif
-    }
-    tsc_crypto_zero(c->history, c->history_count * sizeof(*c->history));
-    free(c->history);
-    c->history = next; c->history_count = map->peer_count;
-    return TSC_OK;
-}
-static void clear_slot(tsc_client *c, size_t slot, int revoked)
-{
-    remember_handshake(c, slot);
-    if (revoked) forget_peer_flows(c, c->peers[slot].ipv4);
-#if TSC_ENABLE_DISCO
-    if (c->peers[slot].active) tsc_disco_remove_peer(&c->disco, c->peers[slot].public_key);
+    if (c->peers[slot].active)
+        tsc_disco_remove_peer(&c->disco, c->peers[slot].public_key);
 #endif
     tsc_wg_peer_remove(&c->wireguard, slot);
     memset(&c->peers[slot], 0, sizeof(c->peers[slot]));
 }
-static int stage_peer(tsc_client *c, const tsc_control_peer *p, int initiate)
+
+static int prepare_slot(tsc_client *c, size_t slot, const tsc_control_peer *p, int initiate)
 {
-    if (!p || !p->has_ipv4) return TSC_ERR_ARGUMENT;
-    size_t slot = peer_by_key(c, p->public_key);
-    if (slot < TSC_CLIENT_PEER_SLOTS) return (int)slot;
-    slot = PROBATION_SLOT;
-    clear_slot(c, slot, 0);
-    ++c->probe_generation;
+    const tsc_control_map *map = tsc_control_get_map(&c->control);
+    size_t i = (size_t)(p - map->peers);
+    tsc_peer_history *h = c->directory->history[i];
+    if (!h) {
+        h = calloc(1, sizeof(*h));
+        if (!h) return TSC_ERR_SPACE;
+        memcpy(h->key, p->public_key, 32);
+        memcpy(h->ipv4, p->ipv4, 4);
+        c->directory->history[i] = h;
+        ++c->history_count;
+    }
     int r = set_wg_peer(c, slot, p);
     if (r) return r;
     fill_peer(&c->peers[slot], p);
+    c->peers[slot].history = h;
     c->peers[slot].initiate_pending = (unsigned)initiate;
     c->peers[slot].last_used_ms = wg_now(c);
-    tsc_peer_history *h = history_key(c, p->public_key);
-    if (h) {
-        memcpy(c->wg_peers[slot].greatest_timestamp, h->timestamp, 12);
-        c->wg_peers[slot].last_initiation_rx = h->last_initiation_rx;
-        c->wg_peers[slot].initiation_received = nonzero(h->timestamp, 12) != 0;
-    }
-    return (int)slot;
+    memcpy(c->wg_peers[slot].greatest_timestamp, h->timestamp, 12);
+    c->wg_peers[slot].last_initiation_rx = h->last_initiation_rx;
+    c->wg_peers[slot].initiation_received = nonzero(h->timestamp, 12) != 0;
+    return TSC_OK;
 }
+
+#if TSC_ENABLE_DISCO
+static int cache_disco(tsc_client *c, const tsc_control_peer *p);
+#endif
+
+static int stage_peer(tsc_client *c, const tsc_control_peer *p, int initiate, size_t *out)
+{
+    if (!p || !p->has_ipv4) return TSC_ERR_ARGUMENT;
+    size_t slot = peer_by_key(c, p->public_key);
+    if (slot < c->wireguard.peer_capacity) {
+        *out = slot;
+        return TSC_OK;
+    }
+    slot = c->session_capacity;
+    if (initiate) {
+        for (size_t i = 0; i < c->session_capacity; ++i)
+            if (!c->peers[i].active) { slot = i; break; }
+    }
+    if (c->peers[slot].active) return TSC_AGAIN;
+    if (slot == c->session_capacity) ++c->probe_generation;
+    *out = slot;
+    int rc = prepare_slot(c, slot, p, initiate);
+#if TSC_ENABLE_DISCO
+    /* Both outbound traffic and an explicit endpoint may open a session
+     * for a cold peer. Inbound requests wait for authentication. */
+    if (rc == TSC_OK && initiate) {
+        rc = cache_disco(c, p);
+        if (rc != TSC_OK) clear_slot(c, slot);
+    }
+#endif
+    return rc;
+}
+
 static tsc_wg_peer *cached_resolve(void *user, tsc_wg *device, const uint8_t key[32])
 {
     tsc_client *c = user;
     if (device != &c->wireguard || !c->allow_traffic) return NULL;
     const tsc_control_peer *p = mapped_key(c, key);
     if (!p) return NULL;
-    int slot = stage_peer(c, p, 0);
-    return slot >= 0 ? &c->wg_peers[slot] : NULL;
+    size_t slot;
+    return stage_peer(c, p, 0, &slot) == TSC_OK ? &c->wg_peers[slot] : NULL;
 }
 #if TSC_ENABLE_DISCO
 static int cache_disco(tsc_client *c, const tsc_control_peer *p)
 {
-    if (!nonzero(p->disco_key, 32)) return TSC_AGAIN;
-    tsc_peer_history *h = history_key(c, p->public_key);
-    if (!h) return TSC_ERR_PROTOCOL;
-    if (!h->shared_valid) {
-        int r = tsc_nacl_box_beforenm(h->shared_key, p->disco_key, c->identity.disco_private);
-        if (r) return r;
-        h->shared_valid = 1;
+    if (!nonzero(p->disco_key, 32) || !find_peer(c->directory->discos,
+        c->directory->disco_count, offsetof(tsc_control_peer, disco_key), p->disco_key, 32)) {
+        tsc_disco_remove_peer(&c->disco, p->public_key);
+        return TSC_OK;
     }
-    tsc_endpoint endpoints[TSC_CONTROL_MAX_ENDPOINTS]; size_t count = 0;
+    tsc_endpoint *endpoints = NULL;
+    size_t count = 0;
+    if (p->endpoint_count) {
+        if (p->endpoint_count > SIZE_MAX / sizeof(*endpoints)) return TSC_ERR_SPACE;
+        endpoints = malloc(p->endpoint_count * sizeof(*endpoints));
+        if (!endpoints) return TSC_ERR_SPACE;
+    }
     for (size_t i = 0; i < p->endpoint_count; ++i) {
         tsc_endpoint ep = tsc_control_endpoint_load(&p->endpoints[i]);
         if (valid_endpoint(&ep)) endpoints[count++] = ep;
     }
-    return tsc_disco_set_peer_cached(&c->disco, p->public_key, p->disco_key,
-                                    endpoints, count, h->shared_key);
+    int rc = tsc_disco_set_peer(&c->disco, p->public_key, p->disco_key, endpoints, count);
+    free(endpoints);
+    return rc;
 }
-static void clear_sweep(tsc_client *c)
+static void clear_temporary_disco(tsc_client *c)
 {
-    if (nonzero(c->sweep_key, 32) && peer_by_key(c, c->sweep_key) == TSC_CLIENT_PEER_SLOTS)
-        tsc_disco_remove_peer(&c->disco, c->sweep_key);
-    memset(c->sweep_key, 0, sizeof(c->sweep_key));
-}
-static void discovery_sweep(tsc_client *c)
-{
-    uint64_t now = wg_now(c);
-    if (now < c->next_sweep_ms) return;
-    c->next_sweep_ms = now + 500;
-    clear_sweep(c);
-    const tsc_control_map *map = tsc_control_get_map(&c->control);
-    for (size_t n = 0; n < map->peer_count; ++n) {
-        c->sweep_cursor %= map->peer_count;
-        const tsc_control_peer *p = &map->peers[c->sweep_cursor++];
-        if (!p->online || !p->has_ipv4 || !p->endpoint_count ||
-            peer_by_key(c, p->public_key) != TSC_CLIENT_PEER_SLOTS) continue;
-        if (cache_disco(c, p) == TSC_OK) {
-            memcpy(c->sweep_key, p->public_key, 32);
-            (void)tsc_disco_probe(&c->disco, p->public_key, 0);
-        }
-        break;
-    }
+    if (nonzero(c->temporary_disco_key, 32) && peer_by_key(c, c->temporary_disco_key) == c->wireguard.peer_capacity)
+        tsc_disco_remove_peer(&c->disco, c->temporary_disco_key);
+    memset(c->temporary_disco_key, 0, sizeof(c->temporary_disco_key));
 }
 static int cached_discovery(tsc_client *c, const tsc_endpoint *source,
     const uint8_t *relay, const uint8_t *packet, size_t length)
 {
     if (length < 62) return TSC_ERR_PROTOCOL;
-    const tsc_control_map *map = tsc_control_get_map(&c->control);
-    const tsc_control_peer *p = NULL;
-    for (size_t i = 0; i < map->peer_count; ++i)
-        if (!memcmp(map->peers[i].disco_key, packet + 6, 32)) { p = &map->peers[i]; break; }
+    const tsc_control_peer *p = find_peer(c->directory->discos, c->directory->disco_count,
+        offsetof(tsc_control_peer, disco_key), packet + 6, 32);
     if (!p || (relay && memcmp(relay, p->public_key, 32))) return TSC_ERR_PROTOCOL;
-    int temporary = peer_by_key(c, p->public_key) == TSC_CLIENT_PEER_SLOTS;
-    if (temporary && memcmp(c->sweep_key, p->public_key, 32)) clear_sweep(c);
+    int temporary = peer_by_key(c, p->public_key) == c->wireguard.peer_capacity;
+    if (temporary && memcmp(c->temporary_disco_key, p->public_key, 32)) clear_temporary_disco(c);
     int present = 0;
-    for (size_t i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
+    for (size_t i = 0; i < c->disco.count; ++i)
         if (c->disco.peers[i].active && !memcmp(c->disco.peers[i].node_key, p->public_key, 32))
             present = 1;
     if (!present) {
         int r = cache_disco(c, p);
         if (r) return r;
     }
-    if (temporary) memcpy(c->sweep_key, p->public_key, 32);
-    return source ? tsc_disco_receive(&c->disco, source, packet, length) :
+    if (temporary) memcpy(c->temporary_disco_key, p->public_key, 32);
+    int rc = source ? tsc_disco_receive(&c->disco, source, packet, length) :
         tsc_disco_receive_relay(&c->disco, relay, packet, length);
+    if (temporary && rc < 0) clear_temporary_disco(c);
+    return rc;
 }
 #endif
 static size_t promote_peer(tsc_client *c)
 {
     size_t slot = 0;
-    for (size_t i = 0; i < TSC_MAX_SESSIONS; ++i) {
+    for (size_t i = 0; i < c->session_capacity; ++i) {
         if (!c->peers[i].active) { slot = i; break; }
         if (c->peers[i].last_used_ms < c->peers[slot].last_used_ms) slot = i;
     }
-    clear_slot(c, slot, 0);
-    c->wg_peers[slot] = c->wg_peers[PROBATION_SLOT];
-    c->peers[slot] = c->peers[PROBATION_SLOT];
-    tsc_wg_peer_remove(&c->wireguard, PROBATION_SLOT);
-    memset(&c->peers[PROBATION_SLOT], 0, sizeof(c->peers[PROBATION_SLOT]));
+    clear_slot(c, slot);
+    c->wg_peers[slot] = c->wg_peers[c->session_capacity];
+    c->peers[slot] = c->peers[c->session_capacity];
+    tsc_wg_peer_remove(&c->wireguard, c->session_capacity);
+    memset(&c->peers[c->session_capacity], 0, sizeof(c->peers[c->session_capacity]));
 #if TSC_ENABLE_DISCO
     const tsc_control_peer *p = mapped_key(c, c->peers[slot].public_key);
     if (p) (void)cache_disco(c, p);
 #endif
     return slot;
 }
-static void recover_transport(tsc_client *c, const tsc_endpoint *source)
+static void recover_transport(tsc_client *c, const tsc_endpoint *source, const uint8_t *relay)
 {
-    if (!source) return;
-    if (c->peers[PROBATION_SLOT].active &&
-        wg_now(c) - c->peers[PROBATION_SLOT].last_used_ms < 5000) return;
-    const tsc_control_map *map = tsc_control_get_map(&c->control);
-    for (size_t i = 0; i < map->peer_count; ++i) {
-        const tsc_control_peer *p = &map->peers[i];
-        if (!p->has_ipv4 || peer_by_key(c, p->public_key) != TSC_CLIENT_PEER_SLOTS) continue;
-        for (size_t j = 0; j < p->endpoint_count; ++j) {
-            tsc_endpoint ep = tsc_control_endpoint_load(&p->endpoints[j]);
-            if (tsc_endpoint_equal(&ep, source)) { (void)stage_peer(c, p, 1); return; }
+    const tsc_control_peer *p = NULL;
+    if (relay) p = mapped_key(c, relay);
+    else if (source && valid_endpoint(source) && c->directory->route_count) {
+        tsc_control_endpoint address;
+        tsc_control_endpoint_store(&address, source);
+        endpoint_route needle = {NULL, &address};
+        const endpoint_route *routes = c->directory->routes;
+        size_t lo = 0, hi = c->directory->route_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (by_endpoint(routes + mid, &needle) < 0) lo = mid + 1;
+            else hi = mid;
         }
+        if (lo < c->directory->route_count && !by_endpoint(routes + lo, &needle))
+            p = routes[lo].peer;
     }
+    if (!p || !p->has_ipv4 || peer_by_key(c, p->public_key) != c->wireguard.peer_capacity) return;
+    /* Unauthenticated transport may trigger recovery, but cannot occupy
+     * an established slot. Throttle by the single spare handshake. */
+    size_t spare = c->session_capacity;
+    if (c->peers[spare].active) return;
+    ++c->probe_generation;
+    (void)prepare_slot(c, spare, p, 1);
 }
-#endif
 
-static int install_map(tsc_client *client)
+static int apply_map(tsc_client *client)
 {
     const tsc_control_map *map = tsc_control_get_map(&client->control);
-#if !TSC_SESSION_CACHE
-    unsigned retained[TSC_CLIENT_PEER_SLOTS] = {0};
-#endif
     uint8_t policy_digest[32];
-    size_t i, j;
     int rc;
     client->allow_traffic = 0;
-    if (!map || !map->has_ipv4 || !nonzero(map->ipv4, 4) ||
-        map->peer_count > TSC_MAX_PEERS) return TSC_ERR_PROTOCOL;
-    rc = tsc_crypto_sha256(&map->policy, sizeof(map->policy), policy_digest);
+    if (!map || !map->has_ipv4 || !nonzero(map->ipv4, 4)) return TSC_ERR_PROTOCOL;
+    rc = tsc_policy_digest(&map->policy, policy_digest);
     if (rc != TSC_OK) return rc;
-    /* Validate the complete map before changing any sessions. */
-    for (i = 0; i < map->peer_count; ++i) {
-        const tsc_control_peer *peer = &map->peers[i];
-        if (!nonzero(peer->public_key, 32) ||
-            peer->endpoint_count > TSC_CONTROL_MAX_ENDPOINTS ||
-            memcmp(peer->public_key, client->wireguard.public_key, 32) == 0 ||
-            (peer->has_ipv4 && memcmp(peer->ipv4, map->ipv4, 4) == 0))
-            return TSC_ERR_PROTOCOL;
-        for (j = 0; j < i; ++j)
-            if (memcmp(peer->public_key, map->peers[j].public_key, 32) == 0 ||
-                (peer->has_ipv4 && map->peers[j].has_ipv4 &&
-                 memcmp(peer->ipv4, map->peers[j].ipv4, 4) == 0))
-                return TSC_ERR_PROTOCOL;
+    rc = directory_build(client, map);
+    if (rc != TSC_OK) return rc;
+#if TSC_ENABLE_DISCO
+    clear_temporary_disco(client);
+    /* Release retired discovery keys before another mapped node can
+     * claim one, independently of the session ordering. */
+    for (size_t i = 0; i < client->disco.count; ++i) {
+        const tsc_disco_peer *peer = &client->disco.peers[i];
+        if (!peer->active) continue;
+        const tsc_control_peer *p = mapped_key(client, peer->node_key);
+        if (!p || memcmp(p->disco_key, peer->disco_key, 32))
+            tsc_disco_remove_peer(&client->disco, peer->node_key);
     }
-    /* Remove absent keys first, so a full map can replace all peers. */
-#if TSC_SESSION_CACHE
-    rc = history_sync(client, map);
-    if (rc) return rc;
-#if TSC_ENABLE_DISCO
-    clear_sweep(client);
 #endif
-#endif
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) {
-        if (!client->peers[i].active) continue;
-        for (j = 0; j < map->peer_count; ++j)
-            if (memcmp(client->peers[i].public_key,
-                         map->peers[j].public_key, 32) == 0) break;
-        if (j == map->peer_count) {
-            forget_peer_flows(client, client->peers[i].ipv4);
-#if TSC_ENABLE_DISCO
-            (void)tsc_disco_remove_peer(&client->disco,
-                                        client->peers[i].public_key);
-#endif
-            (void)tsc_wg_peer_remove(&client->wireguard, i);
-            memset(&client->peers[i], 0, sizeof(client->peers[i]));
+    for (size_t i = 0; i < client->wireguard.peer_capacity; ++i) {
+        tsc_client_peer *slot = &client->peers[i];
+        if (!slot->active) continue;
+        const tsc_control_peer *p = mapped_key(client, slot->public_key);
+        if (!p || !p->has_ipv4) {
+            clear_slot(client, i);
+            continue;
         }
-    }
-#if TSC_SESSION_CACHE
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) {
-        if (!client->peers[i].active) continue;
-        const tsc_control_peer *peer = mapped_key(client, client->peers[i].public_key);
-        if (memcmp(client->peers[i].ipv4, peer->ipv4, 4))
-            forget_peer_flows(client, client->peers[i].ipv4);
-        rc = tsc_wg_peer_set_hybrid(&client->wireguard, i,
-                                    TSC_ENABLE_HYBRID && peer->hybrid);
-        if (rc) return rc;
-        fill_peer(&client->peers[i], peer);
-#if TSC_ENABLE_DISCO
-        if (i != PROBATION_SLOT) (void)cache_disco(client, peer);
-#endif
-    }
-#else
-    for (i = 0; i < map->peer_count; ++i) {
-        const tsc_control_peer *peer = &map->peers[i];
-        size_t slot = peer_by_key(client, peer->public_key);
-        if (slot == TSC_CLIENT_PEER_SLOTS)
-            for (slot = 0; slot < TSC_CLIENT_PEER_SLOTS; ++slot)
-                if (!client->peers[slot].active && !retained[slot]) break;
-        if (slot == TSC_CLIENT_PEER_SLOTS) return TSC_ERR_SPACE;
-        rc = set_wg_peer(client, slot, peer);
+        fill_peer(slot, p);
+        rc = tsc_wg_peer_set_hybrid(&client->wireguard, i, TSC_ENABLE_HYBRID && p->hybrid);
         if (rc != TSC_OK) return rc;
-        if (!client->peers[slot].active || !client->wg_peers[slot].active)
-            client->peers[slot].initiate_pending = 1;
-        if (client->peers[slot].active &&
-            memcmp(client->peers[slot].ipv4, peer->ipv4, 4) != 0)
-            forget_peer_flows(client, client->peers[slot].ipv4);
-        fill_peer(&client->peers[slot], peer);
-        retained[slot] = 1;
 #if TSC_ENABLE_DISCO
-        if (nonzero(peer->disco_key, 32)) {
-            size_t count = client->peers[slot].candidate_count;
-            if (count > TSC_MAX_PEER_ENDPOINTS) count = TSC_MAX_PEER_ENDPOINTS;
-            rc = tsc_disco_set_peer(&client->disco, peer->public_key,
-                                     peer->disco_key,
-                                     client->peers[slot].candidates, count);
-            if (rc != TSC_OK) return rc;
-        } else {
-            (void)tsc_disco_remove_peer(&client->disco, peer->public_key);
-        }
+        rc = cache_disco(client, p);
+        if (rc != TSC_OK) return rc;
 #endif
     }
+    /* A sole remote can have an old session after this listener restarts.
+     * Larger maps recover on traffic rather than starting handshakes for
+     * every mapped identity. */
+    if (map->peer_count == 1 && map->peers[0].has_ipv4 &&
+        peer_by_key(client, map->peers[0].public_key) == client->wireguard.peer_capacity) {
+        rc = prepare_slot(client, 0, &map->peers[0], 1);
+        if (rc != TSC_OK) return rc;
+#if TSC_ENABLE_DISCO
+        rc = cache_disco(client, &map->peers[0]);
+        if (rc != TSC_OK) return rc;
 #endif
+    }
     if (memcmp(client->policy_digest, policy_digest, 32) != 0 ||
         memcmp(client->ipv4, map->ipv4, 4) != 0) {
-        memset(client->flows, 0, sizeof(client->flows));
+        clear_flows(client);
         memcpy(client->policy_digest, policy_digest, 32);
     }
     memcpy(client->ipv4, map->ipv4, 4);
@@ -522,21 +763,19 @@ static int install_map(tsc_client *client)
 
 static void invalidate_dataplane(tsc_client *client)
 {
-    size_t i;
     client->allow_traffic = 0;
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) {
-#if TSC_SESSION_CACHE
-        remember_handshake(client, i);
-#endif
 #if TSC_ENABLE_DISCO
-        if (client->peers[i].active)
-            (void)tsc_disco_remove_peer(&client->disco,
-                                        client->peers[i].public_key);
+    clear_temporary_disco(client);
 #endif
-        (void)tsc_wg_peer_remove(&client->wireguard, i);
-    }
-    memset(client->peers, 0, sizeof(client->peers));
-    memset(client->flows, 0, sizeof(client->flows));
+    clear_flows(client);
+    for (size_t i = 0; i < client->wireguard.peer_capacity; ++i) clear_slot(client, i);
+}
+
+static int install_map(tsc_client *client)
+{
+    int rc = apply_map(client);
+    if (rc != TSC_OK) invalidate_dataplane(client);
+    return rc;
 }
 
 static int current_map(tsc_client *client)
@@ -554,11 +793,24 @@ static int current_map(tsc_client *client)
         invalidate_dataplane(client);
         return TSC_ERR_PROTOCOL;
     }
-    if (map->generation != client->map_generation) {
-        rc = install_map(client);
-        if (rc != TSC_OK) invalidate_dataplane(client);
-        return rc;
-    }
+    if (map->generation != client->map_generation) return install_map(client);
+    return TSC_OK;
+}
+
+int tsc_client_set_peer_endpoint(tsc_client *client, const uint8_t node_key[32],
+                                  const tsc_endpoint *endpoint)
+{
+    if (!client || !client->initialized || !node_key || !valid_endpoint(endpoint))
+        return TSC_ERR_ARGUMENT;
+    int rc = current_map(client);
+    if (rc != TSC_OK) return rc;
+    size_t slot;
+    rc = stage_peer(client, mapped_key(client, node_key), 1, &slot);
+    if (rc != TSC_OK) return rc;
+#if TSC_ENABLE_DISCO
+    tsc_disco_touch(&client->disco, client->peers[slot].public_key);
+#endif
+    set_endpoint(client, slot, endpoint);
     return TSC_OK;
 }
 
@@ -574,16 +826,33 @@ int tsc_client_join(tsc_client *client)
     return install_map(client);
 }
 
+static int refresh_failed(tsc_client *client, int rc)
+{
+    if (client->control_config.max_stale_ms &&
+        (rc == TSC_ERR_IO || rc == TSC_ERR_TIMEOUT || rc == TSC_ERR_SPACE))
+        (void)current_map(client); /* Enforce expiry even during an outage. */
+    else
+        invalidate_dataplane(client);
+    return rc;
+}
+
+int tsc_client_rejoin(tsc_client *client)
+{
+    if (!client || !client->initialized || !client->joined)
+        return TSC_ERR_ARGUMENT;
+    int rc = tsc_control_reconnect(&client->control, client->control_config.auth_key);
+    if (rc != TSC_OK) return refresh_failed(client, rc);
+    return install_map(client);
+}
+
 int tsc_client_refresh_map(tsc_client *client)
 {
     int rc;
     if (!client || !client->initialized || !client->joined)
         return TSC_ERR_ARGUMENT;
-    client->allow_traffic = 0;
     rc = tsc_control_poll(&client->control);
     if (rc != TSC_OK) {
-        invalidate_dataplane(client);
-        return rc;
+        return refresh_failed(client, rc);
     }
     return install_map(client);
 }
@@ -595,8 +864,7 @@ int tsc_client_maintain(tsc_client *client, uint32_t max_age_ms)
         return TSC_ERR_ARGUMENT;
     rc = tsc_control_maintain(&client->control, max_age_ms);
     if (rc != TSC_OK) {
-        invalidate_dataplane(client);
-        return rc;
+        return refresh_failed(client, rc);
     }
     if (!client->allow_traffic) return install_map(client);
     return current_map(client);
@@ -610,21 +878,8 @@ int tsc_client_set_endpoints(tsc_client *client, const tsc_endpoint *endpoints,
 int tsc_client_set_endpoints_typed(tsc_client *client, const tsc_endpoint *endpoints,
                                   const uint8_t *types, size_t count)
 {
-    size_t i;
-    int rc;
-    if (!client || !client->initialized || count > TSC_CONTROL_MAX_ENDPOINTS ||
-        (!endpoints && count)) return TSC_ERR_ARGUMENT;
-    for (i = 0; i < count; ++i)
-        if (!valid_endpoint(&endpoints[i]) || (types && types[i] > 5)) return TSC_ERR_ARGUMENT;
-    if (client->control.implementation) {
-        rc = tsc_control_set_endpoints_typed(&client->control, endpoints, types, count);
-        if (rc != TSC_OK) return rc;
-    }
-    if (count) memmove(client->endpoints, endpoints, count * sizeof(*endpoints));
-    for (i = 0; i < count; ++i) client->endpoint_types[i] = types ? types[i] : 1;
-    client->endpoint_count = count;
-    client->control_config.endpoint_count = count;
-    return TSC_OK;
+    if (!client || !client->initialized) return TSC_ERR_ARGUMENT;
+    return update_local_endpoints(client, endpoints, types, count);
 }
 
 void tsc_client_close(tsc_client *client)
@@ -632,20 +887,21 @@ void tsc_client_close(tsc_client *client)
     if (!client) return;
     if (client->initialized) {
 #if TSC_APP_UDP
-        size_t i;
-        for (i = 0; i < TSC_MAX_UDP_PORTS; ++i)
-            if (client->udp_ports[i])
-                memset(client->udp_ports[i], 0, sizeof(*client->udp_ports[i]));
+        for (size_t i = 0; i < client->udp_count; ++i)
+            memset(client->udp_ports[i], 0, sizeof(*client->udp_ports[i]));
+        free(client->udp_ports);
 #endif
+        clear_flows(client);
+        free(client->endpoints);
+        free(client->endpoint_types);
         tsc_control_close(&client->control);
 #if TSC_ENABLE_DISCO
         tsc_disco_clear(&client->disco);
 #endif
         tsc_wg_destroy(&client->wireguard);
-#if TSC_SESSION_CACHE
-        tsc_crypto_zero(client->history, client->history_count * sizeof(*client->history));
-        free(client->history);
-#endif
+        free(client->wg_peers);
+        free(client->peers);
+        directory_free(client->directory);
     }
     tsc_crypto_zero(client, sizeof(*client));
 }
@@ -665,14 +921,12 @@ const char *tsc_client_last_error(const tsc_client *client)
     return client ? tsc_control_last_error(&client->control) : "invalid client";
 }
 
-static int transmit(tsc_client *client, size_t peer_index,
-                      const void *packet, size_t length)
+static int transmit_current(tsc_client *client, size_t peer_index,
+                            const void *packet, size_t length)
 {
     tsc_client_peer *peer = &client->peers[peer_index];
     size_t i;
     int success = 0, rc, last = TSC_AGAIN;
-    rc = current_map(client);
-    if (rc != TSC_OK) return rc;
     if (!peer->active) return TSC_AGAIN;
 #if TSC_ENABLE_DISCO
     {
@@ -693,9 +947,12 @@ static int transmit(tsc_client *client, size_t peer_index,
         last = rc;
         peer->has_endpoint = 0;
     }
-    for (i = 0; i < peer->candidate_count; ++i) {
-        rc = client->platform.udp_send(client->platform.user,
-                                        &peer->candidates[i], packet, length);
+    const tsc_control_peer *mapped = mapped_key(client, peer->public_key);
+    if (!mapped) return TSC_AGAIN;
+    for (i = 0; i < mapped->endpoint_count; ++i) {
+        tsc_endpoint ep = tsc_control_endpoint_load(&mapped->endpoints[i]);
+        if (!valid_endpoint(&ep)) continue;
+        rc = client->platform.udp_send(client->platform.user, &ep, packet, length);
         if (rc == TSC_OK) success = 1;
         else last = rc;
     }
@@ -706,6 +963,14 @@ static int transmit(tsc_client *client, size_t peer_index,
         else last = rc;
     }
     return success ? TSC_OK : last;
+}
+
+static int transmit(tsc_client *client, size_t peer_index,
+                    const void *packet, size_t length)
+{
+    int rc = current_map(client);
+    if (rc != TSC_OK) return rc;
+    return transmit_current(client, peer_index, packet, length);
 }
 
 /* Checks the IPv4 envelope before source routing or calling an optional stack.
@@ -760,56 +1025,85 @@ static int transport_valid(const uint8_t *packet, size_t length)
     return sum == 65535u;
 }
 
-/* Remember only application-initiated transport tuples. This permits replies
- * under directional ACLs without granting a remote peer a listening port.
- * Policy updates and UDP close revoke the corresponding exceptions. */
-static void remember_flow(tsc_client *client, const uint8_t *packet, size_t length)
+/* Only validated TCP/UDP packets reach this function. A new outbound tuple
+ * is reserved off-index; a failed transmit must grant no reply permission. */
+static tsc_client_flow *find_flow(tsc_client *client, const uint8_t *packet, int reply)
 {
-    size_t header = (packet[0] & 15u) * 4u, i, replace = 0;
-    uint64_t now = wg_now(client), earliest = UINT64_MAX;
-    uint16_t local, remote;
-    if ((packet[9] != 6 && packet[9] != 17) || length < header + 4u) return;
-    local = (uint16_t)(((uint16_t)packet[header] << 8) | packet[header + 1]);
-    remote = (uint16_t)(((uint16_t)packet[header + 2] << 8) | packet[header + 3]);
-    for (i = 0; i < TSC_MAX_FLOWS; ++i) {
-        tsc_client_flow *flow = &client->flows[i];
-        if (flow->active && flow->protocol == packet[9] &&
-            flow->local_port == local && flow->remote_port == remote &&
-            memcmp(flow->remote, packet + 16, 4) == 0) { replace = i; break; }
-        if (!flow->active || flow->expires_ms <= now) { replace = i; earliest = 0; }
-        else if (flow->expires_ms < earliest) { replace = i; earliest = flow->expires_ms; }
+    size_t header = (packet[0] & 15u) * 4u;
+    const uint8_t *local = packet + header + (reply ? 2 : 0);
+    const uint8_t *remote = packet + header + (reply ? 0 : 2);
+    tsc_client_flow key = {0}, *flow;
+    key.protocol = packet[9];
+    key.local_port = (uint16_t)(((uint16_t)local[0] << 8) | local[1]);
+    key.remote_port = (uint16_t)(((uint16_t)remote[0] << 8) | remote[1]);
+    memcpy(key.remote, packet + (reply ? 12 : 16), 4);
+    expire_flows(client, wg_now(client));
+    if (client->flow_count) {
+        size_t bucket = flow_hash(&key, client->flow_capacity);
+        for (flow = client->flows[bucket]; flow; flow = flow->chain)
+            if (flow->protocol == key.protocol && flow->local_port == key.local_port &&
+                flow->remote_port == key.remote_port && !memcmp(flow->remote, key.remote, 4))
+                return flow;
     }
-    client->flows[replace].active = 1;
-    client->flows[replace].protocol = packet[9];
-    client->flows[replace].local_port = local;
-    client->flows[replace].remote_port = remote;
-    memcpy(client->flows[replace].remote, packet + 16, 4);
-    client->flows[replace].expires_ms = now + (packet[9] == 6 ? 120000u : 30000u);
+    if (reply) return NULL;
+    flow = malloc(sizeof(*flow));
+    if (!flow) return NULL;
+    if (client->flow_count == client->flow_capacity &&
+        resize_flows(client, client->flow_capacity ? client->flow_capacity * 2 : 4) != TSC_OK) {
+        free(flow);
+        return NULL;
+    }
+    *flow = key;
+    return flow;
 }
 
-static int reply_flow(tsc_client *client, const uint8_t *packet, size_t length)
+static void refresh_flow(tsc_client *client, tsc_client_flow *flow)
 {
-    size_t header = (packet[0] & 15u) * 4u, i;
-    uint16_t local, remote;
-    uint64_t now = wg_now(client);
-    if ((packet[9] != 6 && packet[9] != 17) || length < header + 4u) return 0;
-    /* A reverse TCP opening SYN must acknowledge our prior initiation. */
-    if (packet[9] == 6 && (length < header + 20u ||
-        ((packet[header + 13] & 2u) && !(packet[header + 13] & 16u)))) return 0;
-    remote = (uint16_t)(((uint16_t)packet[header] << 8) | packet[header + 1]);
-    local = (uint16_t)(((uint16_t)packet[header + 2] << 8) | packet[header + 3]);
-    for (i = 0; i < TSC_MAX_FLOWS; ++i) {
-        tsc_client_flow *flow = &client->flows[i];
-        if (flow->active && flow->expires_ms > now &&
-            flow->protocol == packet[9] && flow->local_port == local &&
-            flow->remote_port == remote &&
-            memcmp(flow->remote, packet + 12, 4) == 0) {
-            flow->expires_ms = now + (packet[9] == 6 ? 120000u : 30000u);
-            return 1;
-        }
+    size_t q = flow->protocol == 17;
+    if (flow->expires_ms) {
+        unlink_idle(client, flow);
+    } else {
+        size_t bucket = flow_hash(flow, client->flow_capacity);
+        flow->chain = client->flows[bucket];
+        client->flows[bucket] = flow;
+        ++client->flow_count;
     }
-    return 0;
+    flow->expires_ms = wg_now(client) + (q ? 30000u : 120000u);
+    flow->older = client->newest[q];
+    flow->newer = NULL;
+    if (flow->older) flow->older->newer = flow;
+    else client->oldest[q] = flow;
+    client->newest[q] = flow;
 }
+
+static int reply_flow(tsc_client *client, const uint8_t *packet)
+{
+    size_t header = (packet[0] & 15u) * 4u;
+    tsc_client_flow *flow;
+    if (packet[9] != 6 && packet[9] != 17) return 0;
+    /* A reverse TCP opening SYN must acknowledge our prior initiation. */
+    if (packet[9] == 6 && (packet[header + 13] & 2u) &&
+        !(packet[header + 13] & 16u)) return 0;
+    flow = find_flow(client, packet, 1);
+    if (!flow) return 0;
+    refresh_flow(client, flow);
+    return 1;
+}
+
+#if TSC_APP_UDP
+/* Keep the bind table sorted. Delivery needs one binary search, and opening
+ * consecutive ephemeral ports normally just appends a pointer. */
+static size_t port_index(const tsc_client *client, uint16_t port)
+{
+    size_t lo = 0, hi = client->udp_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (client->udp_ports[mid]->port < port) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+#endif
 
 static int deliver(tsc_client *client, size_t peer_index,
                      const uint8_t *packet, size_t length)
@@ -834,7 +1128,7 @@ static int deliver(tsc_client *client, size_t peer_index,
         }
         if (!tsc_policy_allows(&map->policy, 4, packet + 12, packet + 16,
                                 packet[9], port) &&
-            !reply_flow(client, packet, actual)) return TSC_AGAIN;
+            !reply_flow(client, packet)) return TSC_AGAIN;
     }
 #if TSC_APP_UDP
     if (packet[9] == 17) {
@@ -842,19 +1136,17 @@ static int deliver(tsc_client *client, size_t peer_index,
         size_t i;
         rc = tsc_packet_udp_decode(packet, actual, &view);
         if (rc != TSC_OK) return rc;
-        for (i = 0; i < TSC_MAX_UDP_PORTS; ++i) {
+        i = port_index(client, view.dst_port);
+        if (i < client->udp_count && client->udp_ports[i]->port == view.dst_port) {
             tsc_udp *socket = client->udp_ports[i];
-            if (socket && socket->port == view.dst_port) {
-                if (socket->receive) {
-                    tsc_endpoint from = {0};
-                    from.family = TSC_AF_IPV4;
-                    from.port = view.src_port;
-                    memcpy(from.address, view.src, 4);
-                    socket->receive(socket->user, socket, &from,
-                                      view.payload, view.length);
-                }
-                return TSC_OK;
+            if (socket->receive) {
+                tsc_endpoint from = {0};
+                from.family = TSC_AF_IPV4;
+                from.port = view.src_port;
+                memcpy(from.address, view.src, 4);
+                socket->receive(socket->user, socket, &from, view.payload, view.length);
             }
+            return TSC_OK;
         }
     }
 #endif
@@ -869,32 +1161,31 @@ static int receive_wireguard(tsc_client *client, const tsc_endpoint *source,
     tsc_wg_event event;
     int rc = current_map(client);
     if (rc != TSC_OK) return rc;
-#if TSC_SESSION_CACHE
     unsigned probe_generation = client->probe_generation;
-#endif
     rc = tsc_wg_receive(&client->wireguard, packet, length,
                             client->inner_buffer, sizeof(client->inner_buffer),
                             &event);
     if (rc != TSC_OK) {
-#if TSC_SESSION_CACHE
-        if (probe_generation != client->probe_generation) clear_slot(client, PROBATION_SLOT, 0);
+        if (probe_generation != client->probe_generation) clear_slot(client, client->session_capacity);
         if (length >= TSC_WG_OVERHEAD && ((const uint8_t *)packet)[0] == 4)
-            recover_transport(client, source);
-#endif
+            recover_transport(client, source, relay_key);
         return rc;
     }
     if (event.authenticated) {
-        if (event.peer_index >= TSC_CLIENT_PEER_SLOTS ||
-            !client->peers[event.peer_index].active ||
-            (relay_key && memcmp(relay_key,
-                client->peers[event.peer_index].public_key, 32) != 0))
-            return TSC_ERR_PROTOCOL;
-#if TSC_SESSION_CACHE
+        if (event.peer_index >= client->wireguard.peer_capacity ||
+            !client->peers[event.peer_index].active) return TSC_ERR_PROTOCOL;
         remember_handshake(client, event.peer_index);
-        if (event.peer_index == PROBATION_SLOT) event.peer_index = promote_peer(client);
-#endif
+        if (relay_key && memcmp(relay_key, client->peers[event.peer_index].public_key, 32)) {
+            if (probe_generation != client->probe_generation)
+                clear_slot(client, client->session_capacity);
+            return TSC_ERR_PROTOCOL;
+        }
+        if (event.peer_index == client->session_capacity) event.peer_index = promote_peer(client);
         client->peers[event.peer_index].last_used_ms = wg_now(client);
         client->peers[event.peer_index].initiate_pending = 0;
+#if TSC_ENABLE_DISCO
+        tsc_disco_touch(&client->disco, client->peers[event.peer_index].public_key);
+#endif
         if (source && valid_endpoint(source)) {
             client->peers[event.peer_index].endpoint = *source;
             client->peers[event.peer_index].has_endpoint = 1;
@@ -927,11 +1218,7 @@ int tsc_client_receive_relay(tsc_client *client, const uint8_t node_key[32],
     if (!mapped_key(client, node_key)) return TSC_ERR_PROTOCOL;
 #if TSC_ENABLE_DISCO
     if (tsc_disco_is_packet(packet, length)) {
-#if TSC_SESSION_CACHE
         return cached_discovery(client, NULL, node_key, packet, length);
-#else
-        return tsc_disco_receive_relay(&client->disco, node_key, packet, length);
-#endif
     }
 #endif
     return receive_wireguard(client, NULL, node_key, packet, length);
@@ -946,6 +1233,7 @@ int tsc_client_poll(tsc_client *client)
     if (!client || !client->initialized) return TSC_ERR_ARGUMENT;
     rc = current_map(client);
     if (rc != TSC_OK) return rc;
+    expire_flows(client, wg_now(client));
     for (budget = 0; budget < TSC_CLIENT_RECEIVE_BUDGET; ++budget) {
         rc = client->platform.udp_receive(client->platform.user, &source,
                   client->receive_buffer, sizeof(client->receive_buffer),&length);
@@ -957,12 +1245,7 @@ int tsc_client_poll(tsc_client *client)
         activity = 1;
 #if TSC_ENABLE_DISCO
         if (tsc_disco_is_packet(client->receive_buffer, length)) {
-#if TSC_SESSION_CACHE
             (void)cached_discovery(client, &source, NULL, client->receive_buffer, length);
-#else
-            (void)tsc_disco_receive(&client->disco, &source,
-                                    client->receive_buffer, length);
-#endif
             continue;
         }
 #endif
@@ -972,11 +1255,9 @@ int tsc_client_poll(tsc_client *client)
                                  client->receive_buffer, length);
         if (!client->allow_traffic) return rc;
     }
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i) {
+    for (i = 0; i < client->wireguard.peer_capacity; ++i) {
         if (!client->peers[i].active) continue;
-        /* Proactive startup replaces a remote peer's stale session after our
-         * process restarts with its persisted identity. Only authenticated
-         * coordinator entries schedule this work; arbitrary UDP cannot. */
+        /* Only mapped identities are eligible to start a handshake. */
         if (client->peers[i].initiate_pending &&
             (client->peers[i].candidate_count || client->peers[i].has_endpoint ||
              client->relay_send)) {
@@ -996,14 +1277,9 @@ int tsc_client_poll(tsc_client *client)
             activity = 1;
         }
     }
-#if TSC_SESSION_CACHE
-    if (client->peers[PROBATION_SLOT].active &&
-        wg_now(client) - client->peers[PROBATION_SLOT].last_used_ms > 10000)
-        clear_slot(client, PROBATION_SLOT, 0);
-#if TSC_ENABLE_DISCO
-    discovery_sweep(client);
-#endif
-#endif
+    if (client->peers[client->session_capacity].active &&
+        wg_now(client) - client->peers[client->session_capacity].last_used_ms > 10000)
+        clear_slot(client, client->session_capacity);
 #if TSC_ENABLE_DISCO
     rc = tsc_disco_tick(&client->disco);
     if (rc < 0 && rc != TSC_ERR_PROTOCOL) return rc;
@@ -1031,38 +1307,20 @@ int tsc_client_send_ip(tsc_client *client, const void *packet, size_t length)
     if (rc != TSC_OK || actual != length || !transport_valid(bytes, length))
         return TSC_ERR_PROTOCOL;
     if (memcmp(bytes + 12, client->ipv4, 4) != 0) return TSC_ERR_ARGUMENT;
-    for (i = 0; i < TSC_CLIENT_PEER_SLOTS; ++i)
+    for (i = 0; i < client->wireguard.peer_capacity; ++i)
         if (client->peers[i].active && client->peers[i].has_ipv4 &&
             memcmp(bytes + 16, client->peers[i].ipv4, 4) == 0) break;
-    if (i == TSC_CLIENT_PEER_SLOTS) {
-#if TSC_SESSION_CACHE
-        const tsc_control_map *map = tsc_control_get_map(&client->control);
-        const tsc_control_peer *peer = NULL;
-        for (size_t j = 0; j < map->peer_count; ++j)
-            if (map->peers[j].has_ipv4 && !memcmp(map->peers[j].ipv4, bytes + 16, 4)) {
-                peer = &map->peers[j]; break;
-            }
+    if (i == client->wireguard.peer_capacity) {
+        const tsc_control_peer *peer = find_peer(client->directory->addresses,
+            client->directory->address_count, offsetof(tsc_control_peer, ipv4), bytes + 16, 4);
         if (!peer) return TSC_AGAIN;
-        rc = stage_peer(client, peer, 1);
-        if (rc < 0) return rc;
-        i = (size_t)rc;
-#else
-        return TSC_AGAIN;
-#endif
+        rc = stage_peer(client, peer, 1, &i);
+        if (rc != TSC_OK) return rc;
     }
-    client->peers[i].last_used_ms = wg_now(client);
-#if TSC_SESSION_CACHE
-    if (i == PROBATION_SLOT) {
-        rc = tsc_wg_start(&client->wireguard, i, client->send_buffer,
-                          sizeof(client->send_buffer), &written);
-        if (rc != TSC_OK && rc != TSC_AGAIN) return rc;
-        if (written) {
-            rc = transmit(client, i, client->send_buffer, written);
-            if (rc < 0) return rc;
-        }
-        return TSC_AGAIN;
-    }
+#if TSC_ENABLE_DISCO
+    tsc_disco_touch(&client->disco, client->peers[i].public_key);
 #endif
+    if (i != client->session_capacity) client->peers[i].last_used_ms = wg_now(client);
     rc = tsc_wg_encrypt(&client->wireguard, i, packet, length,
                          client->send_buffer, sizeof(client->send_buffer),
                          &written);
@@ -1077,57 +1335,96 @@ int tsc_client_send_ip(tsc_client *client, const void *packet, size_t length)
         return TSC_AGAIN;
     }
     if (rc != TSC_OK) return rc;
-    rc = transmit(client, i, client->send_buffer, written);
-    if (rc == TSC_OK) remember_flow(client, bytes, length);
+    /* Map expiry can revoke flows. Revalidate before borrowing a flow
+     * pointer, then keep the map stable through the synchronous send. */
+    rc = current_map(client);
+    if (rc != TSC_OK) return rc;
+    tsc_client_flow *flow = NULL;
+    if (bytes[9] == 6 || bytes[9] == 17) {
+        flow = find_flow(client, bytes, 0);
+        if (!flow) return TSC_ERR_SPACE;
+    }
+    rc = transmit_current(client, i, client->send_buffer, written);
+    if (flow) {
+        if (rc == TSC_OK) refresh_flow(client, flow);
+        else if (!flow->expires_ms) {
+            free(flow);
+            if (!client->flow_count) (void)resize_flows(client, 0);
+        }
+    }
     return rc;
 }
 
 #if TSC_APP_UDP
-static int port_used(const tsc_client *client, uint16_t port)
+static int resize_udp(tsc_client *client, size_t capacity)
 {
-    size_t i;
-    for (i = 0; i < TSC_MAX_UDP_PORTS; ++i)
-        if (client->udp_ports[i] && client->udp_ports[i]->port == port) return 1;
-    return 0;
+    if (!capacity) {
+        free(client->udp_ports);
+        client->udp_ports = NULL;
+    } else {
+        tsc_udp **ports;
+        if (capacity > SIZE_MAX / sizeof(*ports)) return TSC_ERR_SPACE;
+        ports = realloc(client->udp_ports, capacity * sizeof(*ports));
+        if (!ports) return TSC_ERR_SPACE;
+        client->udp_ports = ports;
+    }
+    client->udp_capacity = capacity;
+    return TSC_OK;
 }
 
 int tsc_udp_open(tsc_client *client, tsc_udp *socket, uint16_t port,
                   tsc_udp_receive_fn receive, void *user)
 {
     size_t i;
-    unsigned attempts;
     if (!client || !client->initialized || !socket || socket->client)
         return TSC_ERR_ARGUMENT;
-    if (port && port_used(client, port)) return TSC_ERR_ARGUMENT;
-    for (i = 0; i < TSC_MAX_UDP_PORTS && client->udp_ports[i]; ++i) {}
-    if (i == TSC_MAX_UDP_PORTS) return TSC_ERR_SPACE;
-    if (!port) {
-        for (attempts = 0; attempts <= TSC_MAX_UDP_PORTS; ++attempts) {
+    if (port) {
+        i = port_index(client, port);
+        if (i < client->udp_count && client->udp_ports[i]->port == port)
+            return TSC_ERR_ARGUMENT;
+    } else {
+        uint16_t start = client->next_port;
+        for (;;) {
             port = client->next_port++;
             if (client->next_port < 49152) client->next_port = 49152;
-            if (!port_used(client, port)) break;
+            i = port_index(client, port);
+            if (i == client->udp_count || client->udp_ports[i]->port != port) break;
+            if (client->next_port == start) return TSC_ERR_SPACE;
         }
-        if (attempts > TSC_MAX_UDP_PORTS) return TSC_ERR_SPACE;
     }
+    if (client->udp_count == client->udp_capacity &&
+        resize_udp(client, client->udp_capacity ? client->udp_capacity * 2 : 4) != TSC_OK)
+        return TSC_ERR_SPACE;
+    memmove(client->udp_ports + i + 1, client->udp_ports + i,
+            (client->udp_count - i) * sizeof(*client->udp_ports));
     socket->client = client;
     socket->port = port;
     socket->receive = receive;
     socket->user = user;
     client->udp_ports[i] = socket;
+    ++client->udp_count;
     return TSC_OK;
 }
 
 void tsc_udp_close(tsc_udp *socket)
 {
+    tsc_client *client;
+    tsc_client_flow *next;
     size_t i;
     if (!socket || !socket->client) return;
-    for (i = 0; i < TSC_MAX_UDP_PORTS; ++i)
-        if (socket->client->udp_ports[i] == socket)
-            socket->client->udp_ports[i] = NULL;
-    for (i = 0; i < TSC_MAX_FLOWS; ++i)
-        if (socket->client->flows[i].protocol == 17 &&
-            socket->client->flows[i].local_port == socket->port)
-            memset(&socket->client->flows[i], 0, sizeof(socket->client->flows[i]));
+    client = socket->client;
+    i = port_index(client, socket->port);
+    if (i == client->udp_count || client->udp_ports[i] != socket) return;
+    --client->udp_count;
+    memmove(client->udp_ports + i, client->udp_ports + i + 1,
+            (client->udp_count - i) * sizeof(*client->udp_ports));
+    if (!client->udp_count) (void)resize_udp(client, 0);
+    else if (client->udp_count == client->udp_capacity / 4)
+        (void)resize_udp(client, client->udp_capacity / 2);
+    for (tsc_client_flow *f = client->oldest[1]; f; f = next) {
+        next = f->newer;
+        if (f->local_port == socket->port) remove_flow(client, f);
+    }
     memset(socket, 0, sizeof(*socket));
 }
 

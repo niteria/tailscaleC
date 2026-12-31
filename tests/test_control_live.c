@@ -30,7 +30,7 @@ int main(void) {
     if (r) {fprintf(stderr,"join: %d %s\n",r,tsc_control_last_error(&control));tsc_control_close(&control);return 1;}
     const tsc_control_map *map = tsc_control_get_map(&control);
     if (!map || !map->has_ipv4) {tsc_control_close(&control);return 1;}
-    printf("joined %u.%u.%u.%u peers=%zu rules=%u\n",map->ipv4[0],map->ipv4[1],map->ipv4[2],map->ipv4[3],map->peer_count,map->policy.rule_count);
+    printf("joined %u.%u.%u.%u peers=%zu rules=%zu\n",map->ipv4[0],map->ipv4[1],map->ipv4[2],map->ipv4[3],map->peer_count,map->policy.rule_count);
     uint64_t generation=map->generation;
     r=tsc_control_poll(&control);
     if(r)fprintf(stderr,"poll: %d %s\n",r,tsc_control_last_error(&control));

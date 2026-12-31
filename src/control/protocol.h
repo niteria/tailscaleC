@@ -17,9 +17,6 @@
 #if TSC_NOISE_TX_RECORD_SIZE < 64 || TSC_NOISE_TX_RECORD_SIZE > TSC_NOISE_RECORD_SIZE
 #error "Noise transmit record size must be 64..4096"
 #endif
-#ifndef TSC_CONTROL_HEADER_SIZE
-#define TSC_CONTROL_HEADER_SIZE 2048
-#endif
 
 typedef struct {
     tsc_stream *stream;
@@ -61,7 +58,6 @@ typedef struct {
     int ready, failed, stream_open;
     unsigned has_challenge;
     uint8_t challenge[32];
-    uint8_t header_buffer[TSC_CONTROL_HEADER_SIZE];
 } tsc_h2;
 
 /* Also reads optional EarlyNoise and the server's initial SETTINGS, exposing
@@ -70,13 +66,18 @@ int tsc_h2_start(tsc_h2 *h2, tsc_noise *noise);
 int tsc_h2_post(tsc_h2 *h2, const char *authority, const char *path,
     const void *request, size_t request_length, void *response,
     size_t response_capacity, size_t *response_length, unsigned *http_status);
+/* Stream a normal HTTP/2 body, including a registration response. */
+int tsc_h2_post_stream(tsc_h2 *h2, const char *authority, const char *path,
+    const void *request, size_t request_length,
+    int (*sink)(void *, const void *, size_t), void *user, unsigned *http_status);
 /* Headscale requires Stream:true for an initial map. Return after one complete
  * little-endian length-prefixed map, keeping the stream open until the next
  * request cancels it. Any extra maps in the same DATA frame are discarded. */
 int tsc_h2_post_map(tsc_h2 *h2, const char *authority, const char *path,
     const void *request, size_t request_length, void *response,
     size_t response_capacity, size_t *response_length, unsigned *http_status);
-/* Deliver the first map's JSON incrementally, without its length prefix. */
+/* Deliver the first map's JSON incrementally, without its length prefix.
+ * Set maximum_json to zero for the protocol and platform length limits. */
 int tsc_h2_post_map_stream(tsc_h2 *h2, const char *authority, const char *path,
     const void *request, size_t request_length, size_t maximum_json,
     int (*sink)(void *, const void *, size_t), void *user, unsigned *http_status);

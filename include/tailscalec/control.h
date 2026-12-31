@@ -8,20 +8,7 @@
 extern "C" {
 #endif
 
-#ifndef TSC_MAX_PEERS
-#define TSC_MAX_PEERS 8
-#endif
-#ifndef TSC_CONTROL_MAX_ENDPOINTS
-#define TSC_CONTROL_MAX_ENDPOINTS 8
-#endif
-#ifndef TSC_CONTROL_RESPONSE_SIZE
-#define TSC_CONTROL_RESPONSE_SIZE 32768
-#endif
-#ifndef TSC_CONTROL_JSON_TOKENS
-#define TSC_CONTROL_JSON_TOKENS 1024
-#endif
-
-/* A bounded implementation of TS2021 control, not a local tailscaled wrapper.
+/* TS2021 control client. Directory and policy storage grow with the map.
  * Identity private keys must be securely generated and persisted by the caller.
  * Endpoints are UNDERLYING UDP addresses at which peers can reach this node.
  * Strings and platform callbacks must remain valid until close(). */
@@ -41,19 +28,20 @@ typedef struct {
   const tsc_platform *platform;
   const tsc_endpoint *endpoints;
   size_t endpoint_count;
+  /* Optional outage or staging allocation grace, from the last successful
+   * map. Zero disables grace. Requires a monotonic clock. */
+  uint32_t max_stale_ms;
+  /* Map progress and ESP32 stream hooks. Only service the packet loop from idle. */
+  int (*idle)(void *user);
+  void *idle_user;
+  const uint8_t *bind_ipv4;
   uint16_t preferred_derp; /* Home relay region, 0 when no relay is connected. */
   const uint8_t *endpoint_types; /* Optional tailcfg types, default Local (1). */
 } tsc_control_config;
 
 #if TSC_ENABLE_DERP
-#ifndef TSC_MAX_DERP_REGIONS
-#define TSC_MAX_DERP_REGIONS 64
-#endif
-#ifndef TSC_MAX_DERP_NODES
-#define TSC_MAX_DERP_NODES 8
-#endif
 typedef struct {
-  char hostname[128];
+  char *hostname;
   uint8_t ipv4[4];
   uint16_t derp_port, stun_port;
   unsigned has_ipv4, stun_only;
@@ -61,12 +49,8 @@ typedef struct {
 typedef struct {
   uint16_t id;
   size_t node_count;
-  tsc_control_derp_node nodes[TSC_MAX_DERP_NODES];
+  tsc_control_derp_node *nodes;
 } tsc_control_derp_region;
-#if TSC_MAX_DERP_REGIONS < 1 || TSC_MAX_DERP_REGIONS > 256 || \
-    TSC_MAX_DERP_NODES < 1 || TSC_MAX_DERP_NODES > 16
-#error "DERP map capacities are out of range"
-#endif
 #endif
 
 #if TSC_CONTROL_COMPACT_PEERS
@@ -99,13 +83,16 @@ typedef struct {
   unsigned has_ipv4;
   unsigned has_ipv6;
   unsigned online;
-  tsc_control_endpoint endpoints[TSC_CONTROL_MAX_ENDPOINTS];
+  tsc_control_endpoint *endpoints;
   size_t endpoint_count;
   uint16_t home_derp;
-  char name[TSC_CONTROL_PEER_NAME_SIZE];
+  char *name; /* NULL when the coordinator omitted the name. */
   /* The peer expects Tailscale's hybrid post-quantum WireGuard handshake. */
   unsigned char hybrid;
 } tsc_control_peer;
+
+/* Release an owned peer, never a borrowed entry in a live control map. */
+void tsc_control_peer_clear(tsc_control_peer *peer);
 
 typedef struct {
   uint8_t ipv4[4];
@@ -116,18 +103,14 @@ typedef struct {
   uint64_t expires_at_ms;
   unsigned has_expiry;
   tsc_policy policy;
-#if TSC_CONTROL_DYNAMIC_PEERS
   tsc_control_peer *peers;
   size_t peer_capacity;
-#else
-  tsc_control_peer peers[TSC_MAX_PEERS];
-#endif
   size_t peer_count;
   uint64_t generation;
   uint16_t home_derp;
-  char name[128];
+  char name[256]; /* Fully qualified DNS name, including root and NUL. */
 #if TSC_ENABLE_DERP
-  tsc_control_derp_region derp_regions[TSC_MAX_DERP_REGIONS];
+  tsc_control_derp_region *derp_regions;
   size_t derp_region_count;
 #endif
 } tsc_control_map;
@@ -139,9 +122,14 @@ typedef struct {
 /* Initialize control to {0}. Join is synchronous and uses bounded I/O. Poll
  * refreshes endpoints and opens a fresh full-map stream on the same encrypted
  * connection. The stream remains open between polls, keeping the node online.
- * Unsupported packet filters fail closed with TSC_ERR_UNSUPPORTED; no traffic
- * should be accepted after a failed update. */
+ * Malformed updates clear the map. Call expire before using a cached map. */
 int tsc_control_join(tsc_control *control, const tsc_control_config *config);
+/* Reconnect without discarding the installed map during I/O. Pass NULL
+ * to omit credentials. A failure retains the old map only for transient
+ * transport or staging allocation failures within max_stale_ms. */
+int tsc_control_reconnect(tsc_control *control, const char *auth_key);
+/* A changed relay preference schedules a refresh at the next maintain call. */
+int tsc_control_set_preferred_derp(tsc_control *control, uint16_t region);
 int tsc_control_poll(tsc_control *control);
 /* No network I/O. Remove expired peers and increment map generation; an
  * expired local key clears traffic policy and returns TSC_ERR_PROTOCOL.
@@ -156,13 +144,16 @@ int tsc_control_set_endpoints(tsc_control *control,
                                const tsc_endpoint *endpoints, size_t count);
 int tsc_control_set_endpoints_typed(tsc_control *control,
     const tsc_endpoint *endpoints, const uint8_t *types, size_t count);
+/* Borrowed view. The control object owns all nested arrays and strings.
+ * Reacquire after a refresh, expiry, or failure. */
 const tsc_control_map *tsc_control_get_map(const tsc_control *control);
 const char *tsc_control_last_error(const tsc_control *control);
 void tsc_control_close(tsc_control *control);
-/* Fixed context allocation, excluding platform TCP/TLS/crypto provider heap. */
+/* Fixed context only. Excludes map, endpoints, temporary parsing buffers
+ * and platform TCP/TLS/crypto provider allocations. */
 size_t tsc_control_memory_size(void);
-/* Additional temporary allocation during join/map refresh, zero when the
- * configured fixed context already contains this storage. */
+/* Initial request allocation during join/map refresh. Temporary response,
+ * JSON, projection and request storage grows on demand. */
 size_t tsc_control_scratch_size(void);
 
 #ifdef __cplusplus

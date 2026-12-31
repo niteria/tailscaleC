@@ -35,8 +35,8 @@ the upstream peer and verifies the ESP32's exact reply. Its default second boot 
 NVS, restores the same identity, rejoins without an auth key, and must retain
 the same address without creating another coordinator node.
 
-`config.h` bounds the fixture to two peers, two UDP sockets, four tracked
-flows and a 16 KiB coordination response. `sdkconfig.defaults` enables virtual
+`config.h` selects a two-session cache. Visible peers, UDP sockets, tracked
+flows and control parsing storage grow on demand. `sdkconfig.defaults` enables virtual
 Ethernet and the required mbedTLS primitives. No PSRAM is required. The
 firmware prints client/control storage, free/minimum heap and unused task
 stack; these figures exclude memory used by the host emulator and Docker.

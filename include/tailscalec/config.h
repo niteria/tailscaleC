@@ -41,64 +41,20 @@
 #ifndef TSC_MTU
 #define TSC_MTU 1280
 #endif
-#ifndef TSC_MAX_PEERS
-#define TSC_MAX_PEERS 8
-#endif
-#ifndef TSC_SESSION_CACHE
-#define TSC_SESSION_CACHE 0
-#endif
+/* The directory grows from the coordinator response. Only active sessions
+ * use these resident slots. One spare slot authenticates a candidate before
+ * evicting any established session. */
 #ifndef TSC_MAX_SESSIONS
-#define TSC_MAX_SESSIONS TSC_MAX_PEERS
+#define TSC_MAX_SESSIONS 8
 #endif
-#if TSC_SESSION_CACHE
-/* One probationary slot authenticates a handshake before replacing a session. */
-#define TSC_CLIENT_PEER_SLOTS (TSC_MAX_SESSIONS + 1)
-#else
-#define TSC_CLIENT_PEER_SLOTS TSC_MAX_PEERS
+#if TSC_MAX_SESSIONS < 1
+#error "The session cache needs at least one resident slot"
 #endif
 #ifndef TSC_CONTROL_COMPACT_PEERS
 #define TSC_CONTROL_COMPACT_PEERS 0
 #endif
-#ifndef TSC_CONTROL_DYNAMIC_PEERS
-#define TSC_CONTROL_DYNAMIC_PEERS 0
-#endif
-#if TSC_CONTROL_COMPACT_PEERS
-#define TSC_CONTROL_PEER_NAME_SIZE 1
-#else
-#define TSC_CONTROL_PEER_NAME_SIZE 128
-#endif
-#if TSC_MAX_SESSIONS < 1 || TSC_MAX_SESSIONS > TSC_MAX_PEERS
-#error "Session capacity must be between one and the peer-directory capacity"
-#endif
 #if TSC_CONTROL_COMPACT_PEERS && TSC_ENABLE_IPV6
 #error "Compact endpoint storage requires IPv4 outer transport"
-#endif
-#if TSC_CONTROL_DYNAMIC_PEERS && (!TSC_CONTROL_SINGLE_MAP || !TSC_CONTROL_PROJECT_MAP)
-#error "Dynamic peer storage requires single-map streaming control"
-#endif
-#ifndef TSC_MAX_PEER_ENDPOINTS
-#define TSC_MAX_PEER_ENDPOINTS 8
-#endif
-#ifndef TSC_CONTROL_MAX_ENDPOINTS
-#define TSC_CONTROL_MAX_ENDPOINTS TSC_MAX_PEER_ENDPOINTS
-#endif
-#ifndef TSC_CONTROL_RESPONSE_SIZE
-#define TSC_CONTROL_RESPONSE_SIZE 32768
-#endif
-#ifndef TSC_CONTROL_JSON_TOKENS
-#define TSC_CONTROL_JSON_TOKENS 1024
-#endif
-#ifndef TSC_MAX_UDP_PORTS
-#define TSC_MAX_UDP_PORTS 4
-#endif
-#ifndef TSC_MAX_FLOWS
-#define TSC_MAX_FLOWS 16
-#endif
-#ifndef TSC_MAX_TCP_CONNECTIONS
-#define TSC_MAX_TCP_CONNECTIONS 4
-#endif
-#ifndef TSC_MAX_TCP_LISTENERS
-#define TSC_MAX_TCP_LISTENERS 2
 #endif
 #ifndef TSC_TCP_SEND_BUFFER
 #define TSC_TCP_SEND_BUFFER 2048
@@ -110,12 +66,6 @@
  * MTU-sized segments to reduce packet encryption and acknowledgement work. */
 #ifndef TSC_TCP_MSS
 #define TSC_TCP_MSS 536
-#endif
-#ifndef TSC_MAX_FILTER_RULES
-#define TSC_MAX_FILTER_RULES 32
-#endif
-#ifndef TSC_DISCO_MAX_PROBES
-#define TSC_DISCO_MAX_PROBES (2 * TSC_CLIENT_PEER_SLOTS)
 #endif
 #ifndef TSC_DERP_MAX_HTTP_HEADER
 #define TSC_DERP_MAX_HTTP_HEADER 1024
@@ -149,21 +99,11 @@
     (TSC_ENABLE_HYBRID != 0 && TSC_ENABLE_HYBRID != 1)
 #error "Feature switches must be 0 or 1"
 #endif
-#if TSC_MAX_PEERS < 1 || TSC_MAX_PEERS > 256 || \
-    TSC_MAX_PEER_ENDPOINTS < 1 || TSC_MAX_PEER_ENDPOINTS > 32
-#error "Peer capacities are out of range"
-#endif
-#if TSC_MAX_UDP_PORTS < 1 || TSC_MAX_UDP_PORTS > 256 || \
-    TSC_MAX_TCP_CONNECTIONS < 1 || TSC_MAX_TCP_CONNECTIONS > 256
-#error "Application connection capacities are out of range"
-#endif
 #if TSC_ENABLE_CLIENT && (TSC_MTU < 256 || TSC_MTU > 1280 || \
     TSC_MAX_DATAGRAM_SIZE < ((TSC_MTU + 15) / 16) * 16 + 32)
 #error "Client needs MTU 256..1280 and datagram storage >= padded MTU + 32"
 #endif
-#if TSC_APP_TCP && (TSC_MAX_TCP_CONNECTIONS > 255 || \
-    TSC_MAX_TCP_LISTENERS < 1 || TSC_MAX_TCP_LISTENERS > 255 || \
-    TSC_TCP_SEND_BUFFER < 1072 || TSC_TCP_SEND_BUFFER > 65535 || \
+#if TSC_APP_TCP && (TSC_TCP_SEND_BUFFER < 1072 || TSC_TCP_SEND_BUFFER > 65535 || \
     TSC_TCP_RECEIVE_BUFFER < 536 || TSC_TCP_RECEIVE_BUFFER > 65535 || \
     TSC_TCP_MSS < 536 || TSC_TCP_MSS > TSC_MAX_DATAGRAM_SIZE - 40 || \
     TSC_TCP_SEND_BUFFER < 2 * TSC_TCP_MSS || \
@@ -171,9 +111,6 @@
     (TSC_ENABLE_CLIENT && TSC_TCP_MSS > TSC_MTU - 40) || \
     TSC_MAX_DATAGRAM_SIZE < 576 || (TSC_ENABLE_CLIENT && TSC_MTU < 576))
 #error "TCP capacity/buffer/MTU settings are out of range"
-#endif
-#if TSC_MAX_FLOWS < 1 || TSC_MAX_FLOWS > 4096
-#error "TSC_MAX_FLOWS must be between 1 and 4096"
 #endif
 #if TSC_MAX_DATAGRAM_SIZE < 64 || TSC_MAX_DATAGRAM_SIZE > 65507
 #error "TSC_MAX_DATAGRAM_SIZE must be between 64 and 65507"

@@ -21,6 +21,14 @@ typedef struct {
     int use_tls;         /* 0 = plaintext TCP; 1 = authenticated TLS. */
     const char *ca_pem;  /* Optional explicit trust roots, PEM certificate(s). */
     size_t ca_pem_length; /* Bytes excluding or including a final NUL. */
+    /* ESP32: service other work during blocking socket waits. Must not reenter
+     * this stream; never called by a timeout_ms=0 transfer. A nonzero result
+     * ends the wait with TSC_ERR_TIMEOUT, so an owner can stop promptly. */
+    int (*idle)(void *user);
+    void *idle_user;
+    /* ESP32: optional local IPv4 source address, pinning the connection to
+     * that interface whatever the routing table prefers. */
+    const uint8_t *bind_ipv4;
 } tsc_stream_options;
 
 /* TLS always checks the certificate chain AND the requested host/IP identity.

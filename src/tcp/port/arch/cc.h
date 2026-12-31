@@ -4,16 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "tailscalec/config.h"
-#if defined(ESP_PLATFORM) && defined(TSC_TCP_EXTERNAL_RAM) && TSC_TCP_EXTERNAL_RAM
-#include "esp_attr.h"
-#if !CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
-#error "TSC_TCP_EXTERNAL_RAM requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y"
-#endif
-/* These pools need byte-addressable memory, not DMA memory. Placement is
- * opt-in so boards without PSRAM retain the portable defaults. */
-#define LWIP_DECLARE_MEMORY_ALIGNED(variable, size) \
-    EXT_RAM_BSS_ATTR uint8_t variable[LWIP_MEM_ALIGN_BUFFER(size)]
-#endif
 #ifndef BYTE_ORDER
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #define BYTE_ORDER BIG_ENDIAN

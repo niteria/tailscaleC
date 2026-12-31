@@ -30,6 +30,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static int initialized;
     static tsc_disco base;
+    static uint8_t shared[32];
     static uint8_t peer_public[32];
     static const uint8_t node[32] = {4};
     static const tsc_endpoint source = {.family=TSC_AF_IPV4, .address={127,0,0,1}, .port=1234};
@@ -41,11 +42,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t own_private[32] = {1}, own_node[32] = {2}, peer_private[32] = {3};
         assert(tsc_crypto_x25519_public(peer_public, peer_private) == TSC_OK);
         assert(tsc_disco_init(&base, &platform, &callbacks, own_private, own_node) == TSC_OK);
-        assert(tsc_disco_set_peer(&base, node, peer_public, &source, 1) == TSC_OK);
-        assert(tsc_disco_probe(&base, node, 1) == TSC_OK);
+        assert(tsc_nacl_box_beforenm(shared, peer_public, own_private) == TSC_OK);
         initialized = 1;
     }
+    /* base has keys and callbacks only. Each iteration owns its peers. */
     tsc_disco d = base;
+    assert(tsc_disco_set_peer_cached(&d, node, peer_public, &source, 1, shared) == TSC_OK);
+    assert(tsc_disco_probe(&d, node, 1) == TSC_OK);
     (void)tsc_disco_is_packet(data, size);
     (void)tsc_disco_receive(&d, &source, data, size);
     assert(!d.peers[0].has_best); /* Unauthenticated bytes cannot select paths. */
@@ -56,13 +59,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         memcpy(packet + 6, peer_public, 32);
         memcpy(plain, data, size);
         if (size >= 14 && (data[1] & 4))
-            memcpy(plain + 2, d.probes[0].txid, 12);
+            memcpy(plain + 2, d.peers[0].probes[0].txid, 12);
         assert(tsc_nacl_box_afternm(packet + 62, plain, size, packet + 38,
             d.peers[0].shared_key) == TSC_OK);
-        int via_relay = size && (data[0] & 0x80);
+        int via_relay = size && (data[0] == 3 || (data[0] & 0x80));
         int rc = via_relay ? tsc_disco_receive_relay(&d, node, packet, size + 78) :
             tsc_disco_receive(&d, &source, packet, size + 78);
-        assert(d.peers[0].endpoint_count <= TSC_MAX_PEER_ENDPOINTS);
+        assert(d.peers[0].endpoint_count <= 1 + size / 18);
         uint64_t trust = d.peers[0].trusted_until_ms;
         if (via_relay) assert(!d.peers[0].has_best);
         if (rc == TSC_OK && size >= 32 && data[0] == 2) {

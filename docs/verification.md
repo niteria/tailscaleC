@@ -5,7 +5,30 @@ passing a protocol fixture is not a claim that every feature works together on
 every platform. Linux is the verified POSIX target. ESP32-S3 tests boot actual
 Xtensa firmware under Espressif QEMU, not a host build with MCU functions mocked.
 
-## Confirmed evidence
+## Dynamic capacity regression tests
+
+Run `python3 tools/check_profiles.py --sanitizers` for the host matrix.
+This also compiles the OpenBeken and ESP32 tailnet configurations on the host.
+The optional live-coordinator test requires a separate environment.
+
+| CTest case | Input and expected result |
+| --- | --- |
+| `control_protocol` | Generate a 12,689,712-byte map frame by frame through real Noise record processing and HTTP/2. Install all 100,000 visible peers including the final ID. |
+| `control_map` | Decode 100,000 peers and 100,000 source addresses. Reject malformed or incomplete replacements. Exercise allocation failures and large named filters. |
+| `control_recovery` | Continue packet service during refresh. Handle EOF, HTTP overload, partial staging allocation failure, expired authorization and a clock crossing 32-bit milliseconds. |
+| `policy` | Match 100,000 ranges. Parse more than 100,000 rules and destinations. Check lookups on both sides of interval boundaries. |
+| `session_cache` | Contact the last peer in a 100,000-entry directory. Exercise concurrent handshakes, duplicate discovery keys, eviction, relay recovery and replay after eviction. |
+| `client` | Track 100,000 simultaneous UDP reply flows between simulated nodes and exercise the full ephemeral port range. |
+| `tcp` | Grow through 300 listeners, connections and pending accepts, then verify handle reuse and allocation failures. |
+
+The large map failed at `fetch_map` on revision `b020cee` with the OpenBeken
+configuration. On the updated default Linux release build the streaming case
+used about 25 MiB peak process RSS. The separate map and policy case reached
+about 45 MiB including the generated fixture. These are measurements of host
+test processes. Only peers selected by the coordinator reach a device, and
+its available RAM must cover the visible directory during refresh.
+
+## Earlier interoperability evidence
 
 | Check | Evidence |
 | --- | --- |
@@ -121,20 +144,24 @@ the other runners expect their example firmware to be built first.
 
 ## Limits of this evidence
 
-No physical ESP32 board, Wi-Fi radio or hardware entropy quality was tested.
-QEMU uses virtual Ethernet and the fixture's clock/entropy setup. It does not
-establish compatibility with every ESP32 variant, non-Linux POSIX host or
-Tailscale SaaS feature.
+The 100,000-peer tests ran on Linux. A separate ESP32OS user program on a
+physical ESP32-S3 exercised the policy parser with 10, 26, 64, 65, 301 and
+2,048 sources per grant. Each case allowed TCP port 81 for the last source
+and denied port 82 and the first unlisted source. This checks the parser
+in isolation. The QEMU tests use virtual Ethernet and the fixture's clock
+and entropy setup. They do not measure Wi-Fi or hardware entropy quality.
 
 Application IPv6, fragmented IP traffic, automatic DERP management and complete
 NAT traversal orchestration are not implemented. Independent DERP/STUN protocol
 checks do not establish relay fallback or NAT traversal for the integrated
 client. The integrated network labs use direct IPv4 paths.
 
-Control maps are bounded full responses with a token table, not fully streaming
-JSON-to-peer processing. The application must schedule control maintenance.
-TLS/crypto/OS allocations remain outside packet-state limits. Resource figures
-and QEMU free-heap values are configuration-specific, not a universal RAM cap.
+Each refresh downloads a full visible map. Peer objects are parsed as they
+arrive. The remaining projected JSON, including policy, is buffered and
+tokenized. Allow RAM for temporary storage and both the installed and staged
+directories. The application must schedule control maintenance. TLS, crypto
+and OS allocations add to packet-state memory. Resource figures and QEMU
+free-heap values depend on the configuration.
 
 The [fuzzing workflow](../tests/fuzz/README.md) covers six parser/authentication
 boundaries. Bounded fuzzing, sanitizers, reference interoperability and extensive

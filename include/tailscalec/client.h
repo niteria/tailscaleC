@@ -57,22 +57,21 @@ typedef struct {
      * Feed relayed incoming packets through tsc_client_receive_relay(). */
     tsc_client_relay_send_fn relay_send;
     void *relay_user;
+    /* Optional outage or staging allocation grace, from the last successful
+     * map. Zero disables grace. Requires a monotonic clock. */
+    uint32_t max_stale_ms;
+    /* Map progress and ESP32 stream hooks. Only service the packet loop from idle. */
+    int (*idle)(void *user);
+    void *idle_user;
+    const uint8_t *bind_ipv4;
     uint16_t preferred_derp;
     const uint8_t *endpoint_types; /* Copied at init; Local=1, STUN=2. */
+    /* Concurrent active sessions, independent of the mapped peer count.
+     * Zero selects TSC_MAX_SESSIONS. A spare slot verifies incoming peers. */
+    size_t session_capacity;
 } tsc_client_config;
 
-#ifndef TSC_MAX_FLOWS
-#define TSC_MAX_FLOWS 16
-#endif
-#if TSC_MAX_FLOWS < 1 || TSC_MAX_FLOWS > 1024
-#error "TSC_MAX_FLOWS must be between 1 and 1024"
-#endif
-
-typedef struct {
-    uint64_t expires_ms;
-    uint8_t remote[4], protocol, active;
-    uint16_t local_port, remote_port;
-} tsc_client_flow;
+typedef struct tsc_client_flow tsc_client_flow;
 
 typedef struct {
     unsigned active, has_ipv4, has_endpoint, initiate_pending;
@@ -80,11 +79,11 @@ typedef struct {
     tsc_endpoint endpoint;
     uint64_t endpoint_millis;
     uint64_t last_used_ms;
-    tsc_endpoint candidates[TSC_CONTROL_MAX_ENDPOINTS];
+    struct tsc_peer_history *history;
     size_t candidate_count;
 } tsc_client_peer;
 
-/* Caller-owned, bounded storage. Initialize to {0}; serialize every call on
+/* Caller-owned handle with dynamically allocated state. Initialize to {0}; serialize every call on
  * one event loop. Do not copy a live client. Callback payloads are borrowed
  * until callback return. UDP callbacks may send or close their own socket.
  * The selected configuration header must be identical for every consumer. */
@@ -97,24 +96,22 @@ struct tsc_client {
     int (*tai64n_now)(void *, uint8_t[12]);
     void *clock_user;
     tsc_wg wireguard;
-    tsc_wg_peer wg_peers[TSC_CLIENT_PEER_SLOTS];
-    tsc_client_peer peers[TSC_CLIENT_PEER_SLOTS];
-#if TSC_SESSION_CACHE
-    struct tsc_peer_history *history;
+    tsc_wg_peer *wg_peers;
+    tsc_client_peer *peers;
+    size_t session_capacity;
+    struct tsc_peer_directory *directory;
     size_t history_count;
-    size_t sweep_cursor;
-    uint64_t next_sweep_ms;
-    uint8_t sweep_key[32];
+    uint8_t temporary_disco_key[32];
     unsigned probe_generation;
-#endif
-    tsc_endpoint endpoints[TSC_CONTROL_MAX_ENDPOINTS];
-    uint8_t endpoint_types[TSC_CONTROL_MAX_ENDPOINTS];
+    tsc_endpoint *endpoints;
+    uint8_t *endpoint_types;
     size_t endpoint_count;
 #if TSC_ENABLE_DISCO
     tsc_disco disco;
 #endif
 #if TSC_APP_UDP
-    tsc_udp *udp_ports[TSC_MAX_UDP_PORTS];
+    tsc_udp **udp_ports;
+    size_t udp_count, udp_capacity;
 #endif
     tsc_ip_receive_fn ip_receive;
     void *ip_user;
@@ -125,7 +122,9 @@ struct tsc_client {
     uint16_t next_port, next_identification;
     uint64_t map_generation;
     uint8_t policy_digest[32];
-    tsc_client_flow flows[TSC_MAX_FLOWS];
+    tsc_client_flow **flows;
+    size_t flow_count, flow_capacity;
+    tsc_client_flow *oldest[2], *newest[2]; /* TCP, UDP idle queues */
     uint8_t receive_buffer[TSC_MAX_DATAGRAM_SIZE];
     uint8_t inner_buffer[TSC_MAX_DATAGRAM_SIZE];
     uint8_t send_buffer[TSC_MAX_DATAGRAM_SIZE];
@@ -136,10 +135,12 @@ struct tsc_client {
 
 /* init is local only. join performs authenticated registration and installs
  * the coordinator's map; a successful init never implies tailnet membership.
- * join and refresh_map can block, bounded by control_timeout_ms. A failed map
- * update disables all application traffic until a successful update/join. */
+ * join and refresh_map can block, bounded by control_timeout_ms. Transient I/O or staging
+ * allocation failures can retain access within a configured max_stale_ms. */
 int tsc_client_init(tsc_client *client, const tsc_client_config *config);
 int tsc_client_join(tsc_client *client);
+/* Reopen the session with the current identity and advertised endpoints. */
+int tsc_client_rejoin(tsc_client *client);
 int tsc_client_refresh_map(tsc_client *client);
 /* Call regularly to bound control-map age. This performs network I/O only
  * when max_age_ms elapses, bounded by control_timeout_ms. Nonblocking poll,
@@ -156,13 +157,15 @@ int tsc_client_address(const tsc_client *client, tsc_endpoint *address);
 const char *tsc_client_last_error(const tsc_client *client);
 /* Nonblocking packet and timer processing, with a bounded receive budget.
  * It enforces key expiry but does not refresh the control map; schedule
- * maintain or refresh_map separately. New mapped peers receive an initial
- * handshake, allowing listening-only nodes to recover after a restart. */
+ * maintain or refresh_map separately. Peers are resolved on demand. A
+ * single-peer map also starts a handshake to recover restarted listeners. */
 int tsc_client_poll(tsc_client *client);
 /* Optional stack hook (e.g. TCP). Only authenticated, source-authorized IPv4
  * packets addressed to this node reach the handler. UDP bound ports take
  * precedence. send_ip encrypts a complete IPv4 packet synchronously; AGAIN
- * means handshake/route is pending and the caller must retain/retry data. */
+ * means handshake/route is pending and the caller must retain/retry data.
+ * If a new reply flow cannot be reserved, send_ip returns TSC_ERR_SPACE
+ * before transmitting the application packet. Live flows remain valid. */
 void tsc_client_set_ip_handler(tsc_client *client, tsc_ip_receive_fn receive,
                                 void *user);
 int tsc_client_send_ip(tsc_client *client, const void *packet, size_t length);
@@ -172,7 +175,7 @@ int tsc_client_set_peer_endpoint(tsc_client *client, const uint8_t node_key[32],
                                   const tsc_endpoint *endpoint);
 
 #if TSC_APP_UDP
-/* Initialize sockets to {0}; port zero selects a bounded ephemeral port.
+/* Initialize sockets to {0}; port zero selects a free port in 49152-65535.
  * No OS socket is opened: these ports exist inside the encrypted tailnet. */
 struct tsc_udp {
     tsc_client *client;

@@ -4,6 +4,7 @@
 #include "tailscalec/control.h"
 #include "address.h"
 #include "control_time.h"
+#include "grow.h"
 #include "json.h"
 #include "protocol.h"
 #include "project.h"
@@ -25,109 +26,96 @@
 #define TSC_CONTROL_VERSION_TEXT "131"
 #endif
 #define TSC_HYBRID_CAPABILITY_VERSION 152
-#define REQUEST_SIZE 4096
+/* Enough for the initial HTTP upgrade with a full DNS authority and a
+ * base64-encoded Noise initiation. Subsequent requests grow on demand. */
+#define INITIAL_REQUEST_SIZE 1024
 
-#if TSC_CONTROL_DYNAMIC_SCRATCH
-typedef struct {
-  union { char request[REQUEST_SIZE]; char response[TSC_CONTROL_RESPONSE_SIZE + 1]; };
-  tsc_json_token tokens[TSC_CONTROL_JSON_TOKENS];
-} control_scratch;
-#endif
-
-#if TSC_CONTROL_DYNAMIC_PEERS
 typedef struct {
   tsc_control_peer *data;
   size_t count, capacity;
   int error;
 } peer_batch;
-#endif
 
 typedef struct {
   tsc_control_config config;
   char host[256], authority[288];
   uint16_t port;
-  int tls, connected, map_valid;
+  int tls, connected, map_valid, refresh_due, configured;
   tsc_stream stream;
   tsc_noise noise;
   tsc_h2 h2;
-  tsc_endpoint endpoints[TSC_CONTROL_MAX_ENDPOINTS];
-  uint8_t endpoint_types[TSC_CONTROL_MAX_ENDPOINTS];
+  tsc_endpoint *endpoints;
+  uint8_t *endpoint_types;
   size_t endpoint_count;
   uint8_t node_public[32];
-#if TSC_CONTROL_SINGLE_MAP
-  /* Calls are serialized; refresh already fails closed on any error. Reuse
-   * the old map while traffic is disabled instead of retaining two copies. */
-  union { tsc_control_map map, next_map; };
-#else
   tsc_control_map map, next_map;
-#endif
   char error[160];
-#if TSC_CONTROL_DYNAMIC_SCRATCH
-  control_scratch *scratch;
   char *request, *response;
+  size_t request_capacity, response_capacity, response_length;
   tsc_json_token *tokens;
-#else
-  /* HTTP/2 sends the entire request before receiving the response. */
-  union {
-    char request[REQUEST_SIZE];
-    char response[TSC_CONTROL_RESPONSE_SIZE + 1];
-  };
-  tsc_json_token tokens[TSC_CONTROL_JSON_TOKENS];
-#endif
-  size_t token_count;
+  size_t token_count, token_capacity;
   uint64_t request_started_ms, last_map_ms, last_clock_ms;
   unsigned request_has_clock, has_last_clock, map_has_control_time;
   int64_t map_control_time_ms;
-#if TSC_CONTROL_DYNAMIC_PEERS
   peer_batch batches[2];
   unsigned streaming_peers;
-  uint64_t stream_generation;
-#endif
+  uint64_t next_peer_expiry_ms;
 } control_impl;
 
 static int scratch_open(control_impl *c) {
-#if TSC_CONTROL_DYNAMIC_SCRATCH
-  if (!c->scratch) {
-    c->scratch = malloc(sizeof(*c->scratch));
-    if (!c->scratch) return TSC_ERR_SPACE;
-    c->request = c->scratch->request;
-    c->response = c->scratch->response;
-    c->tokens = c->scratch->tokens;
+  if (!c->request) {
+    c->request = malloc(INITIAL_REQUEST_SIZE);
+    if (!c->request) return TSC_ERR_SPACE;
+    c->request_capacity = INITIAL_REQUEST_SIZE;
   }
-#else
-  (void)c;
-#endif
   return TSC_OK;
 }
 static void scratch_close(control_impl *c) {
-#if TSC_CONTROL_DYNAMIC_SCRATCH
-  if (c->scratch) {
-    tsc_crypto_zero(c->scratch, sizeof(*c->scratch));
-    free(c->scratch);
-    c->scratch = NULL;
-    c->request = c->response = NULL;
-    c->tokens = NULL;
-    c->token_count = 0;
-  }
-#else
-  (void)c;
-#endif
+  if (c->request) tsc_crypto_zero(c->request, c->request_capacity);
+  if (c->response) tsc_crypto_zero(c->response, c->response_capacity);
+  free(c->request);
+  free(c->response);
+  free(c->tokens);
+  c->request = c->response = NULL;
+  c->tokens = NULL;
+  c->token_count = c->token_capacity = 0;
+  c->request_capacity = c->response_capacity = c->response_length = 0;
 }
 
 typedef struct {
-  char *out;
-  size_t capacity, length;
+  control_impl *control;
+  size_t length;
   int error;
 } writer;
 static void put(writer *w, const char *s) {
+  if (w->error) return;
+  control_impl *c = w->control;
   size_t n = strlen(s);
-  if (w->error)
-    return;
-  if (n >= w->capacity - w->length) {
+  if (n >= SIZE_MAX - w->length) {
     w->error = TSC_ERR_SPACE;
     return;
   }
-  memcpy(w->out + w->length, s, n + 1);
+  size_t need = w->length + n + 1;
+  if (need > c->request_capacity) {
+    size_t capacity = c->request_capacity;
+    if (capacity <= SIZE_MAX / 2) capacity *= 2;
+    if (capacity < need) capacity = need;
+    /* Registration may include an auth key. Wipe the previous buffer
+     * before releasing it, including on a later growth failure. */
+    char *grown = malloc(capacity);
+    if (!grown) {
+      w->error = TSC_ERR_SPACE;
+      return;
+    }
+    if (w->length) memcpy(grown, c->request, w->length);
+    if (c->request) {
+      tsc_crypto_zero(c->request, c->request_capacity);
+      free(c->request);
+    }
+    c->request = grown;
+    c->request_capacity = capacity;
+  }
+  memcpy(c->request + w->length, s, n + 1);
   w->length += n;
 }
 static void quoted(writer *w, const char *s) {
@@ -178,13 +166,41 @@ static int decode_key(const char *s, const char *prefix, uint8_t out[32]) {
   }
   return TSC_OK;
 }
+static void peers_clear(tsc_control_peer *peers, size_t count) {
+  for (size_t i = 0; i < count; ++i)
+    tsc_control_peer_clear(&peers[i]);
+  free(peers);
+}
+static void map_clear(tsc_control_map *map) {
+  peers_clear(map->peers, map->peer_count);
+  tsc_policy_clear(&map->policy);
+#if TSC_ENABLE_DERP
+  for (size_t i = 0; i < map->derp_region_count; ++i) {
+    tsc_control_derp_region *region = &map->derp_regions[i];
+    for (size_t j = 0; j < region->node_count; ++j)
+      free(region->nodes[j].hostname);
+    free(region->nodes);
+  }
+  free(map->derp_regions);
+#endif
+  memset(map, 0, sizeof(*map));
+}
 static int fail(control_impl *c, int status, const char *format, ...) {
   va_list ap;
   va_start(ap, format);
   vsnprintf(c->error, sizeof(c->error), format, ap);
   va_end(ap);
-  memset(&c->map.policy, 0, sizeof(c->map.policy));
-  c->map.peer_count = 0;
+  if ((status == TSC_ERR_IO || status == TSC_ERR_TIMEOUT || status == TSC_ERR_SPACE) &&
+      c->map_valid && c->config.max_stale_ms) {
+    uint64_t now = c->config.platform->monotonic_ms(c->config.platform->user);
+    if (now >= c->last_clock_ms && now - c->last_map_ms < c->config.max_stale_ms &&
+        (!c->map.has_expiry || now < c->map.expires_at_ms))
+      return status;
+  }
+  uint64_t generation = c->map.generation;
+  map_clear(&c->map);
+  c->map.generation = generation;
+  c->next_peer_expiry_ms = 0;
   c->map_valid = 0;
   return status;
 }
@@ -269,7 +285,8 @@ static int url(control_impl *c, const char *text) {
 }
 static int connect_stream(control_impl *c) {
   tsc_stream_options options = {c->config.timeout_ms, c->tls, c->config.ca_pem,
-                                c->config.ca_pem_length};
+                                c->config.ca_pem_length, c->config.idle,
+                                c->config.idle_user, c->config.bind_ipv4};
   return tsc_stream_connect(&c->stream, c->host, c->port, &options);
 }
 static int write_all(control_impl *c, const void *buffer, size_t length) {
@@ -286,23 +303,32 @@ static int write_all(control_impl *c, const void *buffer, size_t length) {
   }
   return TSC_OK;
 }
+static int http_failure(unsigned status) {
+  /* A retryable HTTP response carries no new authorization decision. */
+  return status == 429 || (status >= 500 && status <= 599)
+             ? TSC_ERR_IO : TSC_ERR_PROTOCOL;
+}
 static int read_headers(control_impl *c, unsigned *status) {
   size_t n = 0;
-  while (n < REQUEST_SIZE - 1) {
+  for (;;) {
+    if (n > SIZE_MAX - 2) return TSC_ERR_SPACE;
+    if (n + 2 > c->request_capacity) {
+      char *request = tsc_control_grow(c->request, &c->request_capacity, n + 2, 1);
+      if (!request) return TSC_ERR_SPACE;
+      c->request = request;
+    }
     size_t got = 0;
     int r = tsc_stream_read(&c->stream, c->request + n, 1, &got,
                             c->config.timeout_ms);
     if (r)
       return r;
     if (!got)
-      return TSC_ERR_TRUNCATED;
+      return TSC_ERR_IO;
     n++;
     c->request[n] = 0;
     if (n >= 4 && !memcmp(c->request + n - 4, "\r\n\r\n", 4))
       break;
   }
-  if (n == REQUEST_SIZE - 1)
-    return TSC_ERR_SPACE;
   unsigned major, minor, code;
   int consumed = 0;
   if (sscanf(c->request, "HTTP/%u.%u %u%n", &major, &minor, &code, &consumed) !=
@@ -313,9 +339,20 @@ static int read_headers(control_impl *c, unsigned *status) {
   *status = code;
   return TSC_OK;
 }
-static int parse(control_impl *c, const char *json, size_t length) {
-  return tsc_json_parse(json, length, c->tokens, TSC_CONTROL_JSON_TOKENS,
-                        &c->token_count);
+static int parse(control_impl *c, const char *json, size_t length, int map) {
+  /* Reuse the token table for each peer. Only reparse on growth, never
+   * reserve a token per input byte for a long string or unknown metadata. */
+  for (;;) {
+    size_t capacity = c->token_capacity;
+    if (capacity > TSC_JSON_NONE) capacity = TSC_JSON_NONE;
+    int r = (map ? tsc_json_parse_map : tsc_json_parse)(
+        json, length, c->tokens, capacity, &c->token_count);
+    if (r != TSC_ERR_SPACE || capacity >= length) return r;
+    tsc_json_token *tokens = tsc_control_grow(c->tokens, &c->token_capacity,
+                                              capacity + 1, sizeof(*tokens));
+    if (!tokens) return TSC_ERR_SPACE;
+    c->tokens = tokens;
+  }
 }
 static int member(control_impl *c, const char *json, size_t parent,
                   const char *key, size_t *value) {
@@ -326,19 +363,35 @@ static int string(control_impl *c, const char *json, size_t index, char *out,
                   size_t capacity) {
   size_t length = 0;
   int r = tsc_json_string_copy(json, &c->tokens[index], out, capacity, &length);
+  /* The caller supplied storage for the largest valid wire value.
+   * Oversized values are malformed input, never a transient heap failure. */
+  if (r == TSC_ERR_SPACE) return TSC_ERR_PROTOCOL;
   if (!r && strlen(out) != length)
     return TSC_ERR_PROTOCOL;
   return r;
+}
+static int consume_response(void *user, const void *bytes, size_t length) {
+  control_impl *c = user;
+  if (!c) return TSC_OK; /* Endpoint updates only need the status. */
+  if (length >= SIZE_MAX - c->response_length) return TSC_ERR_SPACE;
+  size_t end = c->response_length + length;
+  char *response = tsc_control_grow(c->response, &c->response_capacity, end + 1, 1);
+  if (!response) return TSC_ERR_SPACE;
+  c->response = response;
+  if (length) memcpy(response + c->response_length, bytes, length);
+  response[end] = 0;
+  c->response_length = end;
+  return TSC_OK;
 }
 static int read_server_key(control_impl *c, uint8_t server_key[32]) {
   int r = connect_stream(c);
   if (r)
     return fail(c, r, "connecting to control server");
   int n = snprintf(
-      c->request, REQUEST_SIZE,
+      c->request, c->request_capacity,
       "GET /key?v=%u HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
       TSC_CONTROL_VERSION, c->authority);
-  if (n < 0 || (size_t)n >= REQUEST_SIZE)
+  if (n < 0 || (size_t)n >= c->request_capacity)
     r = TSC_ERR_SPACE;
   else
     r = write_all(c, c->request, (size_t)n);
@@ -346,25 +399,21 @@ static int read_server_key(control_impl *c, uint8_t server_key[32]) {
   if (!r)
     r = read_headers(c, &status);
   if (!r && status != 200)
-    r = fail(c, TSC_ERR_PROTOCOL, "server key request returned HTTP %u",
+    r = fail(c, http_failure(status), "server key request returned HTTP %u",
              status);
-  size_t used = 0;
-  while (!r && used < TSC_CONTROL_RESPONSE_SIZE) {
+  c->response_length = 0;
+  while (!r) {
     size_t got = 0;
-    r = tsc_stream_read(&c->stream, c->response + used,
-                        TSC_CONTROL_RESPONSE_SIZE - used, &got,
+    r = tsc_stream_read(&c->stream, c->request, c->request_capacity, &got,
                         c->config.timeout_ms);
-    if (r || !got)
-      break;
-    used += got;
+    if (r || !got) break;
+    r = consume_response(c, c->request, got);
   }
   tsc_stream_close(&c->stream);
   if (r)
     return fail(c, r, "receiving server key");
-  if (used == TSC_CONTROL_RESPONSE_SIZE)
-    return fail(c, TSC_ERR_SPACE, "server key response too large");
-  c->response[used] = 0;
-  r = parse(c, c->response, used);
+  if (!c->response_length) return fail(c, TSC_ERR_TRUNCATED, "empty server key");
+  r = parse(c, c->response, c->response_length, 0);
   size_t item = 0;
   if (!r)
     r = member(c, c->response, 0, "publicKey", &item);
@@ -408,12 +457,12 @@ static int upgrade(control_impl *c, const uint8_t server_key[32]) {
     return fail(c, r, "creating Noise handshake");
   base64(initiation, sizeof(initiation), encoded);
   int n = snprintf(
-      c->request, REQUEST_SIZE,
+      c->request, c->request_capacity,
       "POST /ts2021 HTTP/1.1\r\nHost: %s\r\nUpgrade: "
       "tailscale-control-protocol\r\nConnection: Upgrade\r\nUser-Agent: "
       "tailscalec\r\nX-Tailscale-Handshake: %s\r\nContent-Length: 0\r\n\r\n",
       c->authority, encoded);
-  if (n < 0 || (size_t)n >= REQUEST_SIZE)
+  if (n < 0 || (size_t)n >= c->request_capacity)
     return fail(c, TSC_ERR_SPACE, "upgrade request too large");
   r = write_all(c, c->request, (size_t)n);
   unsigned status = 0;
@@ -422,7 +471,7 @@ static int upgrade(control_impl *c, const uint8_t server_key[32]) {
   if (r)
     return fail(c, r, "reading Noise HTTP upgrade");
   if (status != 101)
-    return fail(c, TSC_ERR_PROTOCOL, "Noise upgrade returned HTTP %u", status);
+    return fail(c, http_failure(status), "Noise upgrade returned HTTP %u", status);
   r = tsc_noise_handshake_finish(&c->noise);
   if (r)
     return fail(c, r, "authenticating Noise server");
@@ -442,21 +491,23 @@ static void hostinfo(writer *w, control_impl *c) {
   put(w, "}}");
 }
 static int post(control_impl *c, const char *path, size_t request_length,
-                size_t *length, int streaming) {
+                size_t *length) {
   unsigned status = 0;
-  int r = (streaming ? tsc_h2_post_map : tsc_h2_post)(
-      &c->h2, c->authority, path, c->request, request_length, c->response,
-      TSC_CONTROL_RESPONSE_SIZE, length, &status);
+  c->response_length = 0;
+  int r = tsc_h2_post_stream(&c->h2, c->authority, path, c->request,
+      request_length, consume_response, length ? c : NULL, &status);
   if (r)
     return fail(c, r, "control HTTP/2 request failed (%s)", path);
-  c->response[*length] = 0;
   if (status != 200)
-    return fail(c, TSC_ERR_PROTOCOL, "%s returned HTTP %u", path, status);
+    return fail(c, http_failure(status), "%s returned HTTP %u", path, status);
+  if (length) {
+    *length = c->response_length;
+    if (!*length) return fail(c, TSC_ERR_TRUNCATED, "empty response (%s)", path);
+  }
   return TSC_OK;
 }
 static int register_node(control_impl *c) {
-  writer w = {c->request, REQUEST_SIZE, 0, 0};
-  c->request[0] = 0;
+  writer w = {c, 0, 0};
   char key[65];
   hexkey(c->node_public, key);
   put(&w, "{\"Version\":" TSC_CONTROL_VERSION_TEXT ",\"NodeKey\":\"nodekey:");
@@ -482,12 +533,12 @@ static int register_node(control_impl *c) {
   hostinfo(&w, c);
   put(&w, "}");
   if (w.error)
-    return fail(c, w.error, "registration request exceeds configured capacity");
+    return fail(c, w.error, "allocating registration request");
   size_t length = 0;
-  int r = post(c, "/machine/register", w.length, &length, 0);
+  int r = post(c, "/machine/register", w.length, &length);
   if (r)
     return r;
-  r = parse(c, c->response, length);
+  r = parse(c, c->response, length, 0);
   if (r)
     return fail(c, r, "malformed registration response");
   size_t index = 0;
@@ -563,19 +614,60 @@ static int parse_addresses(control_impl *c, const char *json, size_t node,
   }
   return peer->has_ipv4 || peer->has_ipv6 ? TSC_OK : TSC_ERR_PROTOCOL;
 }
-#if TSC_CONTROL_COMPACT_PEERS
-static unsigned endpoint_rank(control_impl *c, const tsc_endpoint *ep) {
-  const uint8_t *a = ep->address;
-  if (a[0] == 127 || !a[0] || a[0] >= 224 || (a[0] == 169 && a[1] == 254)) return 0;
-  int private_ip = a[0] == 10 || (a[0] == 172 && a[1] >= 16 && a[1] < 32) ||
-                   (a[0] == 192 && a[1] == 168) || (a[0] == 100 && a[1] >= 64 && a[1] < 128);
-  if (!private_ip) return 3;
-  for (size_t i = 0; i < c->endpoint_count; ++i)
-    if (c->endpoints[i].family == TSC_AF_IPV4 && !memcmp(c->endpoints[i].address, a, 3)) return 4;
-  return 1;
+void tsc_control_peer_clear(tsc_control_peer *peer) {
+  if (!peer) return;
+  free(peer->name);
+  free(peer->endpoints);
+  memset(peer, 0, sizeof(*peer));
 }
+
+/* Preserve the coordinator's candidate order while dropping repeated
+ * addresses. A temporary open-addressed index avoids quadratic scans for
+ * machines advertising many interfaces. Zero represents an unused slot. */
+static int parse_endpoints(control_impl *c, const char *json, size_t item,
+                           tsc_control_peer *peer) {
+  if (c->tokens[item].type != TSC_JSON_ARRAY) return TSC_ERR_PROTOCOL;
+  size_t count = c->tokens[item].next - item - 1;
+  if (!count) return TSC_OK;
+  if (count > SIZE_MAX / sizeof(*peer->endpoints) ||
+      count > SIZE_MAX / 2 / sizeof(size_t)) return TSC_ERR_SPACE;
+  peer->endpoints = malloc(count * sizeof(*peer->endpoints));
+  if (!peer->endpoints) return TSC_ERR_SPACE;
+  size_t slots = count * 2;
+  size_t *seen = calloc(slots, sizeof(*seen));
+  if (!seen) return TSC_ERR_SPACE;
+  int r = TSC_OK;
+  for (size_t i = item + 1; i < c->tokens[item].next; i = c->tokens[i].next) {
+    char text[100];
+    tsc_endpoint endpoint;
+    r = string(c, json, i, text, sizeof(text));
+    if (!r) r = tsc_control_endpoint_parse(text, &endpoint);
+    if (r) break;
+#if !TSC_ENABLE_IPV6
+    if (endpoint.family == TSC_AF_IPV6) continue;
 #endif
-static int parse_node(control_impl *c, const char *json, size_t index,
+    size_t bytes = endpoint.family == TSC_AF_IPV4 ? 4 : 16;
+    uint32_t hash = endpoint.port;
+    for (size_t j = 0; j < bytes; ++j)
+      hash = (hash ^ endpoint.address[j]) * UINT32_C(16777619);
+    size_t pos = hash % slots;
+    while (seen[pos]) {
+      tsc_endpoint previous = tsc_control_endpoint_load(&peer->endpoints[seen[pos] - 1]);
+      if (tsc_endpoint_equal(&endpoint, &previous)) break;
+      pos = (pos + 1) % slots;
+    }
+    if (seen[pos]) continue;
+    tsc_control_endpoint_store(&peer->endpoints[peer->endpoint_count], &endpoint);
+    seen[pos] = ++peer->endpoint_count;
+  }
+  free(seen);
+  if (!peer->endpoint_count) {
+    free(peer->endpoints);
+    peer->endpoints = NULL;
+  }
+  return r;
+}
+static int parse_node_fields(control_impl *c, const char *json, size_t index,
                        tsc_control_peer *peer) {
   memset(peer, 0, sizeof(*peer));
   peer->online = 1; /* Missing status is a hint of unknown, never a denial. */
@@ -588,7 +680,7 @@ static int parse_node(control_impl *c, const char *json, size_t index,
       value <= 0)
     return TSC_ERR_PROTOCOL;
   peer->id = (uint64_t)value;
-  char text[160];
+  char text[sizeof(c->next_map.name)];
   if (member(c, json, index, "Online", &item) == TSC_OK &&
       c->tokens[item].type != TSC_JSON_NULL) {
     int online;
@@ -614,10 +706,13 @@ static int parse_node(control_impl *c, const char *json, size_t index,
         return r;
     }
   }
-  if (TSC_CONTROL_PEER_NAME_SIZE > 1 && member(c, json, index, "Name", &item) == TSC_OK) {
-    r = string(c, json, item, peer->name, sizeof(peer->name));
-    if (r)
-      return r;
+  if (member(c, json, index, "Name", &item) == TSC_OK) {
+    r = string(c, json, item, text, sizeof(text));
+    if (r) return r;
+    size_t n = strlen(text) + 1;
+    peer->name = malloc(n);
+    if (!peer->name) return TSC_ERR_SPACE;
+    memcpy(peer->name, text, n);
   }
   /* Mirrors wireguard-go's peerUsesHybridHandshakes: the peer's capability
    * version supports hybrid handshakes and control has not disabled them. */
@@ -659,56 +754,19 @@ static int parse_node(control_impl *c, const char *json, size_t index,
     }
   }
   if (member(c, json, index, "Endpoints", &item) == TSC_OK &&
-      c->tokens[item].type != TSC_JSON_NULL) {
-    if (c->tokens[item].type != TSC_JSON_ARRAY)
-      return TSC_ERR_PROTOCOL;
-    for (size_t i = item + 1; i < c->tokens[item].next; i = c->tokens[i].next) {
-      r = string(c, json, i, text, sizeof(text));
-      if (r)
-        return r;
-      tsc_endpoint endpoint;
-      r = tsc_control_endpoint_parse(text, &endpoint);
-      if (r)
-        return r;
-#if !TSC_ENABLE_IPV6
-      if (endpoint.family == TSC_AF_IPV6)
-        continue;
-#endif
-      int duplicate = 0;
-      for (size_t j = 0; j < peer->endpoint_count; j++) {
-        tsc_endpoint previous = tsc_control_endpoint_load(&peer->endpoints[j]);
-        if (tsc_endpoint_equal(&endpoint, &previous))
-          duplicate = 1;
-      }
-      if (duplicate)
-        continue;
-      if (peer->endpoint_count >= TSC_CONTROL_MAX_ENDPOINTS) {
-#if TSC_CONTROL_COMPACT_PEERS
-        /* Candidate addresses are reachability hints, not authorization.
-         * Keep a bounded set, preferring public/same-LAN paths over extra
-         * bridges and virtual interfaces on larger machines. */
-        size_t least = 0;
-        unsigned rank = UINT_MAX;
-        for (size_t j = 0; j < peer->endpoint_count; ++j) {
-          tsc_endpoint candidate = tsc_control_endpoint_load(&peer->endpoints[j]);
-          unsigned score = endpoint_rank(c, &candidate);
-          if (score <= rank) { rank = score; least = j; }
-        }
-        if (endpoint_rank(c, &endpoint) > rank)
-          tsc_control_endpoint_store(&peer->endpoints[least], &endpoint);
-        continue;
-#else
-        return TSC_ERR_SPACE;
-#endif
-      }
-      tsc_control_endpoint_store(&peer->endpoints[peer->endpoint_count++], &endpoint);
-    }
-  }
+      c->tokens[item].type != TSC_JSON_NULL)
+    return parse_endpoints(c, json, item, peer);
   return TSC_OK;
+}
+static int parse_node(control_impl *c, const char *json, size_t index,
+                      tsc_control_peer *peer) {
+  int r = parse_node_fields(c, json, index, peer);
+  if (r) tsc_control_peer_clear(peer);
+  return r;
 }
 static int parse_policy(control_impl *c, const char *json) {
   tsc_policy *policy = &c->next_map.policy;
-  memset(policy, 0, sizeof(*policy));
+  tsc_policy_clear(policy);
   size_t item;
   int r = member(c, json, 0, "PacketFilter", &item);
   if (r == TSC_OK) {
@@ -733,11 +791,10 @@ static int parse_policy(control_impl *c, const char *json) {
                            &reset) == TSC_OK) {
     if (c->tokens[reset].type != TSC_JSON_NULL)
       return TSC_ERR_UNSUPPORTED;
-    memset(policy, 0, sizeof(*policy));
+    tsc_policy_clear(policy);
   }
-  /* A nonstreaming MapRequest supplies a fresh policy map. The sole base
-   * set can replace the legacy PacketFilter; other named sets are appended.
-   * Legacy+other named sets with base deletion is rejected conservatively. */
+  /* The first response on a new stream supplies a fresh policy. The base
+   * set replaces the legacy PacketFilter; other named sets are appended. */
   size_t base;
   if (tsc_json_object_find(json, c->tokens, c->token_count, item, "base",
                            &base) == TSC_OK) {
@@ -749,11 +806,15 @@ static int parse_policy(control_impl *c, const char *json) {
   }
   for (size_t k = item + 1; k < c->tokens[item].next;) {
     size_t value = k + 1;
-    char name[128];
-    r = string(c, json, k, name, sizeof(name));
-    if (r)
+    /* Only these two reserved names have special meaning. A longer key
+     * denotes an ordinary set, regardless of its encoded or decoded size. */
+    char name[sizeof("base")];
+    size_t decoded;
+    r = tsc_json_string_copy(json, &c->tokens[k], name, sizeof(name), &decoded);
+    if (!r && strlen(name) != decoded) return TSC_ERR_PROTOCOL;
+    if (r && r != TSC_ERR_SPACE)
       return r;
-    if (strcmp(name, "*") && strcmp(name, "base") &&
+    if ((r == TSC_ERR_SPACE || (strcmp(name, "*") && strcmp(name, "base"))) &&
         c->tokens[value].type != TSC_JSON_NULL) {
       r = tsc_policy_append_json(policy,
                                 (const uint8_t *)json + c->tokens[value].start,
@@ -819,7 +880,60 @@ static int node_expiry(control_impl *c, const char *json, size_t node,
   }
   return TSC_OK;
 }
+/* Check each identity field independently using one reusable half-full
+ * index. Keys point into a completed directory, so no peer copy is needed. */
+static int insert_unique(const void **slots, size_t capacity,
+                         const void *key, size_t length) {
+  const uint8_t *bytes = key;
+  uint32_t hash = UINT32_C(2166136261);
+  for (size_t i = 0; i < length; ++i)
+    hash = (hash ^ bytes[i]) * UINT32_C(16777619);
+  size_t slot = hash % capacity;
+  while (slots[slot]) {
+    if (!memcmp(slots[slot], key, length))
+      return TSC_ERR_PROTOCOL;
+    if (++slot == capacity) slot = 0;
+  }
+  slots[slot] = key;
+  return TSC_OK;
+}
+static int validate_peers(const tsc_control_map *map, const uint8_t node_key[32]) {
+  if (!map->peer_count) return TSC_OK;
+  if (map->peer_count > SIZE_MAX / 2 / sizeof(void *)) return TSC_ERR_SPACE;
+  size_t capacity = map->peer_count * 2;
+  const void **slots = malloc(capacity * sizeof(*slots));
+  if (!slots) return TSC_ERR_SPACE;
+  int r = TSC_OK;
+  for (unsigned field = 0; field < 4 && !r; ++field) {
+    memset(slots, 0, capacity * sizeof(*slots));
+    for (size_t i = 0; i < map->peer_count && !r; ++i) {
+      const tsc_control_peer *p = &map->peers[i];
+      if (field == 0) {
+        if (p->id == map->node_id || tsc_crypto_equal(p->public_key, node_key, 32) ||
+            (p->has_ipv4 && map->has_ipv4 && !memcmp(p->ipv4, map->ipv4, 4)) ||
+            (p->has_ipv6 && map->has_ipv6 && !memcmp(p->ipv6, map->ipv6, 16)))
+          r = TSC_ERR_PROTOCOL;
+        else
+          r = insert_unique(slots, capacity, &p->id, sizeof(p->id));
+      } else if (field == 1)
+        r = insert_unique(slots, capacity, p->public_key, sizeof(p->public_key));
+      else if (field == 2 && p->has_ipv4)
+        r = insert_unique(slots, capacity, p->ipv4, sizeof(p->ipv4));
+      else if (field == 3 && p->has_ipv6)
+        r = insert_unique(slots, capacity, p->ipv6, sizeof(p->ipv6));
+    }
+  }
+  free(slots);
+  return r;
+}
 #if TSC_ENABLE_DERP
+/* Count direct children once to allocate exactly the required relay storage. */
+static size_t child_count(const control_impl *c, size_t parent) {
+  size_t count = 0;
+  for (size_t i = parent + 1; i < c->tokens[parent].next; i = c->tokens[i].next)
+    ++count;
+  return count;
+}
 static int derp_port(control_impl *c, const char *json, size_t node,
                      const char *name, uint16_t fallback, uint16_t *out) {
   size_t item;
@@ -844,10 +958,13 @@ static int parse_derp_map(control_impl *c, const char *json) {
     return TSC_OK;
   if (r || c->tokens[regions].type != TSC_JSON_OBJECT)
     return TSC_ERR_PROTOCOL;
+  size_t count = child_count(c, regions) / 2;
+  if (!count) return TSC_OK;
+  if (count > SIZE_MAX / sizeof(*c->next_map.derp_regions)) return TSC_ERR_SPACE;
+  c->next_map.derp_regions = calloc(count, sizeof(*c->next_map.derp_regions));
+  if (!c->next_map.derp_regions) return TSC_ERR_SPACE;
   for (size_t key = regions + 1; key < c->tokens[regions].next;) {
     size_t value = key + 1, item;
-    if (c->next_map.derp_region_count == TSC_MAX_DERP_REGIONS)
-      return TSC_ERR_SPACE;
     tsc_control_derp_region *region =
         &c->next_map.derp_regions[c->next_map.derp_region_count++];
     int64_t id;
@@ -855,20 +972,26 @@ static int parse_derp_map(control_impl *c, const char *json) {
         tsc_json_int64(json, &c->tokens[item], &id) || id < 1 || id > 65535)
       return TSC_ERR_PROTOCOL;
     region->id = (uint16_t)id;
-    for (size_t previous = 0; previous + 1 < c->next_map.derp_region_count; ++previous)
-      if (c->next_map.derp_regions[previous].id == region->id)
-        return TSC_ERR_PROTOCOL;
     size_t nodes;
     if (member(c, json, value, "Nodes", &nodes) ||
         c->tokens[nodes].type != TSC_JSON_ARRAY)
       return TSC_ERR_PROTOCOL;
+    size_t node_count = child_count(c, nodes);
+    if (node_count) {
+      if (node_count > SIZE_MAX / sizeof(*region->nodes)) return TSC_ERR_SPACE;
+      region->nodes = calloc(node_count, sizeof(*region->nodes));
+      if (!region->nodes) return TSC_ERR_SPACE;
+    }
     for (size_t n = nodes + 1; n < c->tokens[nodes].next; n = c->tokens[n].next) {
-      if (region->node_count == TSC_MAX_DERP_NODES)
-        return TSC_ERR_SPACE;
       tsc_control_derp_node *node = &region->nodes[region->node_count++];
       if (member(c, json, n, "HostName", &item) ||
-          string(c, json, item, node->hostname, sizeof(node->hostname)) ||
-          !node->hostname[0])
+          c->tokens[item].type != TSC_JSON_STRING)
+        return TSC_ERR_PROTOCOL;
+      size_t length = c->tokens[item].end - c->tokens[item].start;
+      if (!length || length == SIZE_MAX) return TSC_ERR_PROTOCOL;
+      node->hostname = malloc(length + 1);
+      if (!node->hostname) return TSC_ERR_SPACE;
+      if (string(c, json, item, node->hostname, length + 1))
         return TSC_ERR_PROTOCOL;
       for (const char *p = node->hostname; *p; ++p)
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
@@ -894,30 +1017,31 @@ static int parse_derp_map(control_impl *c, const char *json) {
     }
     key = c->tokens[value].next;
   }
-  return TSC_OK;
+  if (count > SIZE_MAX / 2 / sizeof(void *)) return TSC_ERR_SPACE;
+  const void **slots = calloc(2 * count, sizeof(*slots));
+  if (!slots) return TSC_ERR_SPACE;
+  for (size_t i = 0; i < count && !r; ++i)
+    r = insert_unique(slots, 2 * count, &c->next_map.derp_regions[i].id, sizeof(uint16_t));
+  free(slots);
+  return r;
 }
 #endif
 
-#if TSC_CONTROL_DYNAMIC_PEERS
 static void stream_cleanup(control_impl *c) {
   for (unsigned i = 0; i < 2; ++i) {
-    free(c->batches[i].data);
+    peers_clear(c->batches[i].data, c->batches[i].count);
     memset(&c->batches[i], 0, sizeof(c->batches[i]));
   }
+  map_clear(&c->next_map);
   c->streaming_peers = 0;
 }
 static void map_storage_clear(control_impl *c) {
-  free(c->map.peers);
-  c->map.peers = NULL;
-  c->map.peer_count = c->map.peer_capacity = 0;
+  map_clear(&c->map);
   stream_cleanup(c);
 }
 static void stream_begin(control_impl *c) {
-  uint64_t generation = c->map.generation;
-  map_storage_clear(c);
-  memset(&c->map, 0, sizeof(c->map));
-  c->map_valid = 0;
-  c->stream_generation = generation;
+  /* Transport callbacks may still service packets using the installed map. */
+  stream_cleanup(c);
   c->streaming_peers = 1;
 }
 static int stream_node(control_impl *c, peer_batch *batch, const char *json) {
@@ -931,8 +1055,17 @@ static int stream_node(control_impl *c, peer_batch *batch, const char *json) {
     if (tsc_json_bool(json, &c->tokens[item], &value)) return TSC_ERR_PROTOCOL;
     if (!value) return TSC_OK;
   }
-  tsc_control_peer peer;
-  int r = parse_node(c, json, 0, &peer);
+  if (batch->count == batch->capacity) {
+    if (batch->count == SIZE_MAX) return TSC_ERR_SPACE;
+    tsc_control_peer *data = tsc_control_grow(batch->data, &batch->capacity,
+                                              batch->count + 1, sizeof(*data));
+    if (!data) return TSC_ERR_SPACE;
+    batch->data = data;
+  }
+  /* The batch owns even a partially decoded record, including its strings
+   * and endpoint list. Any failure discards this entire source at cleanup. */
+  tsc_control_peer *peer = &batch->data[batch->count++];
+  int r = parse_node(c, json, 0, peer);
   if (r) return r;
   r = member(c, json, 0, "KeyExpiry", &item);
   if (!r && c->tokens[item].type != TSC_JSON_NULL) {
@@ -941,17 +1074,8 @@ static int stream_node(control_impl *c, peer_batch *batch, const char *json) {
     if (r) return r;
     r = tsc_control_time_parse(text, &epoch, &remainder, &zero);
     if (r) return r;
-    if (!zero) { peer.has_expiry = 1; peer.staging_expiry_unix_ms = epoch; }
+    if (!zero) { peer->has_expiry = 1; peer->staging_expiry_unix_ms = epoch; }
   } else if (r != TSC_OK && r != TSC_AGAIN) return r;
-  if (batch->count == TSC_MAX_PEERS) return TSC_ERR_SPACE;
-  if (batch->count == batch->capacity) {
-    size_t capacity = batch->capacity + 8;
-    if (capacity > TSC_MAX_PEERS) capacity = TSC_MAX_PEERS;
-    tsc_control_peer *data = realloc(batch->data, capacity * sizeof(*data));
-    if (!data) return TSC_ERR_SPACE;
-    batch->data = data; batch->capacity = capacity;
-  }
-  batch->data[batch->count++] = peer;
   return TSC_OK;
 }
 static int projected_peer(void *user, const char *json, size_t length, unsigned source) {
@@ -959,14 +1083,38 @@ static int projected_peer(void *user, const char *json, size_t length, unsigned 
   if (source < 1 || source > 2) return TSC_ERR_ARGUMENT;
   peer_batch *batch = &c->batches[source - 1];
   if (!batch->error) {
-    int r = parse(c, json, length);
+    int r = parse(c, json, length, 0);
     batch->error = r ? r : stream_node(c, batch, json);
   }
   /* Errors are retained separately: Peers takes precedence over PeersChanged
    * even when those fields arrive in the opposite order. */
   return 0;
 }
-static int install_streamed_peers(control_impl *c, const char *json, uint64_t now) {
+/* No successfully installed deadline can be zero: it would already have
+ * expired. This sentinel still permits a valid deadline of UINT64_MAX. */
+static uint64_t prune_peers(tsc_control_map *map, uint64_t now) {
+  size_t retained = 0;
+  uint64_t earliest = 0;
+  for (size_t i = 0; i < map->peer_count; ++i) {
+    tsc_control_peer *peer = &map->peers[i];
+    if (peer->has_expiry) {
+      if (now >= peer->expires_at_ms) {
+        tsc_control_peer_clear(peer);
+        continue;
+      }
+      if (!earliest || peer->expires_at_ms < earliest)
+        earliest = peer->expires_at_ms;
+    }
+    if (retained != i) {
+      map->peers[retained] = *peer;
+      memset(peer, 0, sizeof(*peer));
+    }
+    ++retained;
+  }
+  map->peer_count = retained;
+  return earliest;
+}
+static int install_streamed_peers(control_impl *c, const char *json) {
   size_t item;
   unsigned source = 0;
   int r = member(c, json, 0, "Peers", &item);
@@ -979,45 +1127,33 @@ static int install_streamed_peers(control_impl *c, const char *json, uint64_t no
     return TSC_ERR_PROTOCOL; /* Non-object array elements were not streamed. */
   peer_batch *batch = &c->batches[source];
   if (batch->error) return batch->error;
+  for (size_t i = 0; i < batch->count; ++i) {
+    tsc_control_peer *peer = &batch->data[i];
+    if (!peer->has_expiry) continue;
+    if (!c->map_has_control_time || !c->request_has_clock) return TSC_ERR_UNSUPPORTED;
+    int64_t epoch = peer->staging_expiry_unix_ms;
+    uint64_t deadline = c->request_started_ms;
+    if (epoch > c->map_control_time_ms) {
+      uint64_t delta = (uint64_t)(epoch - c->map_control_time_ms);
+      if (delta > UINT64_MAX - deadline) return TSC_ERR_PROTOCOL;
+      deadline += delta;
+    }
+    peer->expires_at_ms = deadline;
+  }
   c->next_map.peers = batch->data;
   c->next_map.peer_capacity = batch->capacity;
-  batch->data = NULL;
-  for (size_t i = 0; i < batch->count; ++i) {
-    tsc_control_peer peer = c->next_map.peers[i];
-    if (peer.has_expiry) {
-      if (!c->map_has_control_time || !c->request_has_clock) return TSC_ERR_UNSUPPORTED;
-      int64_t epoch = peer.staging_expiry_unix_ms;
-      uint64_t deadline = c->request_started_ms;
-      if (epoch > c->map_control_time_ms) {
-        uint64_t delta = (uint64_t)(epoch - c->map_control_time_ms);
-        if (delta > UINT64_MAX - deadline) return TSC_ERR_PROTOCOL;
-        deadline += delta;
-      }
-      if (now >= deadline) continue;
-      peer.expires_at_ms = deadline;
-    }
-    c->next_map.peers[c->next_map.peer_count++] = peer;
-  }
+  c->next_map.peer_count = batch->count;
+  memset(batch, 0, sizeof(*batch));
   return TSC_OK;
 }
-#endif
 
 static int parse_map(control_impl *c, const char *json, size_t length) {
-#if TSC_CONTROL_DYNAMIC_PEERS
-  uint64_t generation = c->stream_generation;
   if (!c->streaming_peers) return fail(c, TSC_ERR_ARGUMENT, "peer stream not started");
-#else
-  uint64_t generation = c->map.generation;
-#endif
-  int r = parse(c, json, length);
+  int r = parse(c, json, length, 1);
   if (r)
     return fail(c, r, "malformed map JSON or token capacity exceeded");
   if (c->tokens[0].type != TSC_JSON_OBJECT)
     return fail(c, TSC_ERR_PROTOCOL, "map is not an object");
-  c->map_valid = 0;
-#if !TSC_CONTROL_DYNAMIC_PEERS
-  memset(&c->next_map, 0, sizeof(c->next_map));
-#endif
   r = map_time(c, json);
   if (r)
     return fail(c, r, "invalid authenticated coordinator time");
@@ -1035,7 +1171,16 @@ static int parse_map(control_impl *c, const char *json, size_t length) {
   r = parse_node(c, json, node, &self);
   if (r)
     return fail(c, r, "invalid own node or address capacity exceeded");
-  if (!tsc_crypto_equal(self.public_key, c->node_public, 32))
+  memcpy(c->next_map.ipv4, self.ipv4, 4);
+  memcpy(c->next_map.ipv6, self.ipv6, 16);
+  c->next_map.has_ipv4 = self.has_ipv4;
+  c->next_map.has_ipv6 = self.has_ipv6;
+  c->next_map.node_id = self.id;
+  c->next_map.home_derp = self.home_derp;
+  if (self.name) memcpy(c->next_map.name, self.name, strlen(self.name) + 1);
+  int own_key = tsc_crypto_equal(self.public_key, c->node_public, 32);
+  tsc_control_peer_clear(&self);
+  if (!own_key)
     return fail(c, TSC_ERR_PROTOCOL, "map contains another node's identity");
   size_t item;
   int authorized;
@@ -1047,123 +1192,49 @@ static int parse_map(control_impl *c, const char *json, size_t length) {
       (tsc_json_bool(json, &c->tokens[item], &authorized) != TSC_OK ||
        authorized))
     return fail(c, TSC_ERR_PROTOCOL, "node key expired");
-  memcpy(c->next_map.ipv4, self.ipv4, 4);
-  memcpy(c->next_map.ipv6, self.ipv6, 16);
-  c->next_map.has_ipv4 = self.has_ipv4;
-  c->next_map.has_ipv6 = self.has_ipv6;
-  c->next_map.node_id = self.id;
-  c->next_map.home_derp = self.home_derp;
-  if (!member(c, json, node, "Name", &item)) {
-    r = string(c, json, item, c->next_map.name, sizeof(c->next_map.name));
-    if (r) return fail(c, r, "invalid own node name");
-  }
   r = node_expiry(c, json, node, &c->next_map.has_expiry,
                   &c->next_map.expires_at_ms);
   if (r)
     return fail(c, r, "cannot safely determine local key expiry");
   if (c->next_map.has_expiry && now >= c->next_map.expires_at_ms)
     return fail(c, TSC_ERR_PROTOCOL, "local node key expired");
-#if TSC_CONTROL_DYNAMIC_PEERS
-  r = install_streamed_peers(c, json, now);
-  if (r) return fail(c, r, "invalid streamed peers or directory capacity exceeded");
-  for (size_t i = 0; i < c->next_map.peer_count; ++i) {
-    const tsc_control_peer *peer = &c->next_map.peers[i];
-    if (peer->id == self.id || tsc_crypto_equal(peer->public_key, self.public_key, 32) ||
-        (peer->has_ipv4 && self.has_ipv4 && !memcmp(peer->ipv4, self.ipv4, 4)) ||
-        (peer->has_ipv6 && self.has_ipv6 && !memcmp(peer->ipv6, self.ipv6, 16)))
-      return fail(c, TSC_ERR_PROTOCOL, "self identity or address listed as peer");
-    for (size_t j = 0; j < i; ++j) {
-      const tsc_control_peer *previous = &c->next_map.peers[j];
-      if (peer->id == previous->id || tsc_crypto_equal(peer->public_key, previous->public_key, 32) ||
-          (peer->has_ipv4 && previous->has_ipv4 && !memcmp(peer->ipv4, previous->ipv4, 4)) ||
-          (peer->has_ipv6 && previous->has_ipv6 && !memcmp(peer->ipv6, previous->ipv6, 16)))
-        return fail(c, TSC_ERR_PROTOCOL, "duplicate peer identity or address");
-    }
-  }
-#else
-  r = member(c, json, 0, "Peers", &item);
-  /* Each fetch starts a new map stream. Tailscale sends its initial complete
-   * peer set as PeersChanged, while Headscale uses Peers. This is not a delta
-   * merge: no state from a previous stream may survive a full refresh. */
-  if (r == TSC_AGAIN || (r == TSC_OK && c->tokens[item].type == TSC_JSON_NULL))
-    r = member(c, json, 0, "PeersChanged", &item);
-  if (r == TSC_OK && c->tokens[item].type != TSC_JSON_NULL) {
-    if (c->tokens[item].type != TSC_JSON_ARRAY)
-      return fail(c, TSC_ERR_PROTOCOL, "invalid peer array");
-    for (size_t i = item + 1; i < c->tokens[item].next; i = c->tokens[i].next) {
-      size_t state;
-      int value;
-      if (member(c, json, i, "Expired", &state) == TSC_OK) {
-        if (tsc_json_bool(json, &c->tokens[state], &value) != TSC_OK)
-          return fail(c, TSC_ERR_PROTOCOL, "invalid peer expiry state");
-        if (value)
-          continue;
-      }
-      if (member(c, json, i, "MachineAuthorized", &state) == TSC_OK) {
-        if (tsc_json_bool(json, &c->tokens[state], &value) != TSC_OK)
-          return fail(c, TSC_ERR_PROTOCOL, "invalid peer authorization state");
-        if (!value)
-          continue;
-      }
-      unsigned has_expiry;
-      uint64_t deadline;
-      r = node_expiry(c, json, i, &has_expiry, &deadline);
-      if (r)
-        return fail(c, r, "cannot safely determine peer key expiry");
-      if (has_expiry && now >= deadline)
-        continue;
-      if (c->next_map.peer_count >= TSC_MAX_PEERS)
-        return fail(c, TSC_ERR_SPACE, "peer map exceeds TSC_MAX_PEERS");
-      tsc_control_peer *peer = &c->next_map.peers[c->next_map.peer_count];
-      r = parse_node(c, json, i, peer);
-      if (r)
-        return fail(c, r, "invalid peer node or endpoint capacity exceeded");
-      peer->has_expiry = has_expiry;
-      peer->expires_at_ms = deadline;
-      if (peer->id == self.id ||
-          tsc_crypto_equal(peer->public_key, self.public_key, 32) ||
-          (peer->has_ipv4 && self.has_ipv4 &&
-           !memcmp(peer->ipv4, self.ipv4, 4)) ||
-          (peer->has_ipv6 && self.has_ipv6 &&
-           !memcmp(peer->ipv6, self.ipv6, 16)))
-        return fail(c, TSC_ERR_PROTOCOL,
-                    "self identity or address listed as peer");
-      for (size_t j = 0; j < c->next_map.peer_count; j++) {
-        tsc_control_peer *previous = &c->next_map.peers[j];
-        if (peer->id == previous->id ||
-            tsc_crypto_equal(peer->public_key, previous->public_key, 32) ||
-            (peer->has_ipv4 && previous->has_ipv4 &&
-             !memcmp(peer->ipv4, previous->ipv4, 4)) ||
-            (peer->has_ipv6 && previous->has_ipv6 &&
-             !memcmp(peer->ipv6, previous->ipv6, 16)))
-          return fail(c, TSC_ERR_PROTOCOL,
-                      "duplicate peer identity or address");
-      }
-      c->next_map.peer_count++;
-    }
-  } else if (r != TSC_AGAIN && r != TSC_OK)
-    return fail(c, r, "invalid peers field");
-#endif
+  r = install_streamed_peers(c, json);
+  if (r) return fail(c, r, "invalid streamed peers or allocation failure");
+  uint64_t next_expiry = prune_peers(&c->next_map, now);
+  r = validate_peers(&c->next_map, c->node_public);
+  if (r) return fail(c, r, "duplicate peer identity or address, or allocation failure");
 #if TSC_ENABLE_DERP
   r = parse_derp_map(c, json);
   if (r)
-    return fail(c, r, "DERP map malformed or exceeds configured capacity");
+    return fail(c, r, "DERP map malformed or allocation failed");
 #endif
   r = parse_policy(c, json);
   if (r)
     return fail(c, r,
                 "packet filter unsupported, malformed, or exceeds capacity");
-  c->next_map.generation = generation + 1;
+  /* Parsing a large policy may take time. Age the map from completion,
+   * but always keep the conservative request-time anchor for key expiry. */
+  if (c->request_has_clock) {
+    r = monotonic_now(c, &now);
+    if (r) return r;
+    if (c->next_map.has_expiry && now >= c->next_map.expires_at_ms)
+      return fail(c, TSC_ERR_PROTOCOL, "local node key expired");
+    if (next_expiry && now >= next_expiry)
+      next_expiry = prune_peers(&c->next_map, now);
+  }
+  c->next_map.generation = c->map.generation + 1;
+  map_clear(&c->map);
   c->map = c->next_map;
+  memset(&c->next_map, 0, sizeof(c->next_map));
+  c->next_peer_expiry_ms = next_expiry;
   c->map_valid = 1;
-  c->last_map_ms = c->request_started_ms;
+  c->last_map_ms = now;
   c->error[0] = 0;
   return TSC_OK;
 }
 static int build_map_request(control_impl *c, int streaming,
                              size_t *request_length) {
-  writer w = {c->request, REQUEST_SIZE, 0, 0};
-  c->request[0] = 0;
+  writer w = {c, 0, 0};
   char key[65];
   hexkey(c->node_public, key);
   put(&w, "{\"Version\":" TSC_CONTROL_VERSION_TEXT ",\"NodeKey\":\"nodekey:");
@@ -1195,11 +1266,36 @@ static int build_map_request(control_impl *c, int streaming,
   hostinfo(&w, c);
   put(&w, "}");
   if (w.error)
-    return fail(c, w.error, "map request exceeds configured capacity");
+    return fail(c, w.error, "allocating map request");
   *request_length = w.length;
   return TSC_OK;
 }
+/* A busy stream can stay readable for the entire transfer. Give the
+ * packet owner the same service interval as a blocking ESP32 socket wait.
+ * Only the installed map is visible to the callback. */
+typedef struct {
+  control_impl *control;
+  tsc_json_project *projection;
+  uint64_t serviced_ms;
+} map_receiver;
+
+static int receive_map(void *user, const void *bytes, size_t length) {
+  map_receiver *receiver = user;
+  control_impl *c = receiver->control;
+  if (c->config.idle && c->request_has_clock) {
+    uint64_t now;
+    int r = monotonic_now(c, &now);
+    if (r) return r;
+    if (now - receiver->serviced_ms >= 5) {
+      receiver->serviced_ms = now;
+      if (c->config.idle(c->config.idle_user)) return TSC_ERR_TIMEOUT;
+    }
+  }
+  return tsc_json_project_feed(receiver->projection, bytes, length);
+}
+
 static int fetch_map(control_impl *c) {
+  c->refresh_due = 0;
   c->request_has_clock = 0;
   if (c->config.platform && c->config.platform->monotonic_ms) {
     int clock_result = monotonic_now(c, &c->request_started_ms);
@@ -1209,56 +1305,32 @@ static int fetch_map(control_impl *c) {
   }
   /* New coordinators ignore endpoint changes in streaming MapRequests. A
    * separate lightweight update also keeps the permanent map protocol small. */
-  size_t request_length = 0, length = 0;
+  size_t request_length = 0;
   int r = build_map_request(c, 0, &request_length);
   if (!r)
-    r = post(c, "/machine/map", request_length, &length, 0);
+    r = post(c, "/machine/map", request_length, NULL);
   if (!r)
     r = build_map_request(c, 1, &request_length);
-#if TSC_CONTROL_PROJECT_MAP
+  if (r) return r;
   tsc_json_project projection;
-  tsc_json_project_init(&projection, c->response, TSC_CONTROL_RESPONSE_SIZE + 1);
-#if TSC_CONTROL_DYNAMIC_PEERS
+  tsc_json_project_init(&projection, NULL, 0);
   stream_begin(c);
   projection.peer_handler = projected_peer;
   projection.peer_user = c;
-#endif
   unsigned status = 0;
-  if (!r)
-    r = tsc_h2_post_map_stream(&c->h2, c->authority, "/machine/map", c->request,
-        request_length, 131072, tsc_json_project_feed, &projection, &status);
-  if (!r && status != 200) r = TSC_ERR_PROTOCOL;
+  map_receiver receiver = {c, &projection, c->request_started_ms};
+  r = tsc_h2_post_map_stream(&c->h2, c->authority, "/machine/map", c->request,
+      request_length, 0, receive_map, &receiver, &status);
+  if (!r && status != 200) r = http_failure(status);
   if (!r) r = tsc_json_project_finish(&projection);
-  if (r) {
-#if TSC_CONTROL_DYNAMIC_PEERS
-    stream_cleanup(c);
-#endif
-    return fail(c, r, "streaming control transport/projection failed");
-  }
-  r = parse_map(c, c->response, projection.used);
-#if TSC_CONTROL_DYNAMIC_PEERS
+  if (!r) r = parse_map(c, projection.output, projection.used);
+  else fail(c, r, "streaming control transport/projection failed");
+  tsc_json_project_clear(&projection);
   stream_cleanup(c);
-#endif
   return r;
-#else
-  if (!r)
-    r = post(c, "/machine/map", request_length, &length, 1);
-  if (r)
-    return r;
-  /* MapResponse framing is an uncompressed little-endian uint32 JSON size. */
-  if (length < 4)
-    return fail(c, TSC_ERR_TRUNCATED, "map response has no length prefix");
-  const uint8_t *p = (const uint8_t *)c->response;
-  uint32_t n = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-               ((uint32_t)p[3] << 24);
-  if (n != length - 4)
-    return fail(c, TSC_ERR_PROTOCOL, "unexpected map response length");
-  return parse_map(c, c->response + 4, n);
-#endif
 }
 int tsc_control_join(tsc_control *control, const tsc_control_config *config) {
   if (!control || !config || control->implementation ||
-      config->endpoint_count > TSC_CONTROL_MAX_ENDPOINTS ||
       (config->endpoint_count && !config->endpoints))
     return TSC_ERR_ARGUMENT;
   control_impl *c = calloc(1, sizeof(*c));
@@ -1266,6 +1338,8 @@ int tsc_control_join(tsc_control *control, const tsc_control_config *config) {
     return TSC_ERR_SPACE;
   control->implementation = c;
   c->config = *config;
+  if (config->max_stale_ms && (!config->platform || !config->platform->monotonic_ms))
+    return fail(c, TSC_ERR_ARGUMENT, "outage grace requires a monotonic clock");
   if (!c->config.timeout_ms)
     c->config.timeout_ms = 10000;
   if (c->config.timeout_ms > INT_MAX)
@@ -1280,7 +1354,19 @@ int tsc_control_join(tsc_control *control, const tsc_control_config *config) {
   r = tsc_crypto_x25519_public(c->node_public, config->node_private_key);
   if (r)
     return fail(c, r, "invalid node private key");
-  r = scratch_open(c);
+  c->configured = 1;
+  return tsc_control_reconnect(control, config->auth_key);
+}
+
+int tsc_control_reconnect(tsc_control *control, const char *auth_key) {
+  control_impl *c = control ? control->implementation : NULL;
+  if (!c || !c->configured) return TSC_ERR_ARGUMENT;
+  c->connected = 0;
+  tsc_stream_close(&c->stream);
+  tsc_noise_clear(&c->noise);
+  c->config.auth_key = auth_key;
+  const tsc_control_config *config = &c->config;
+  int r = scratch_open(c);
   if (r) return fail(c, r, "control scratch allocation failed");
   uint8_t server_key[32];
   if (config->server_public_key) {
@@ -1329,11 +1415,8 @@ int tsc_control_expire(tsc_control *control) {
   if (!c->map_valid)
     return TSC_ERR_PROTOCOL;
   if (!c->config.platform || !c->config.platform->monotonic_ms) {
-    if (c->map.has_expiry)
+    if (c->map.has_expiry || c->next_peer_expiry_ms)
       return fail(c, TSC_ERR_UNSUPPORTED, "expiry clock unavailable");
-    for (size_t i = 0; i < c->map.peer_count; i++)
-      if (c->map.peers[i].has_expiry)
-        return fail(c, TSC_ERR_UNSUPPORTED, "expiry clock unavailable");
     return TSC_OK;
   }
   uint64_t now;
@@ -1345,19 +1428,11 @@ int tsc_control_expire(tsc_control *control) {
       c->map.generation++;
     return fail(c, TSC_ERR_PROTOCOL, "local node key expired");
   }
-  size_t retained = 0;
-  for (size_t i = 0; i < c->map.peer_count; i++) {
-    if (c->map.peers[i].has_expiry && now >= c->map.peers[i].expires_at_ms)
-      continue;
-    if (retained != i)
-      c->map.peers[retained] = c->map.peers[i];
-    retained++;
-  }
-  if (retained != c->map.peer_count) {
-    memset(c->map.peers + retained, 0,
-           (c->map.peer_count - retained) * sizeof(c->map.peers[0]));
-    c->map.peer_count = retained;
-    c->map.generation++;
+  if (c->config.max_stale_ms && now - c->last_map_ms >= c->config.max_stale_ms)
+    return fail(c, TSC_ERR_PROTOCOL, "control map is stale");
+  if (c->next_peer_expiry_ms && now >= c->next_peer_expiry_ms) {
+    c->next_peer_expiry_ms = prune_peers(&c->map, now);
+    ++c->map.generation;
   }
   return TSC_OK;
 }
@@ -1374,9 +1449,18 @@ int tsc_control_maintain(tsc_control *control, uint32_t max_age_ms) {
     return r;
   if (!c->connected)
     return fail(c, TSC_ERR_IO, "control is disconnected");
-  if (now - c->last_map_ms < max_age_ms)
+  if (!c->refresh_due && now - c->last_map_ms < max_age_ms)
     return TSC_OK;
   return tsc_control_poll(control);
+}
+int tsc_control_set_preferred_derp(tsc_control *control, uint16_t region) {
+  control_impl *c = control ? control->implementation : NULL;
+  if (!c) return TSC_ERR_ARGUMENT;
+  if (c->config.preferred_derp != region) {
+    c->config.preferred_derp = region;
+    c->refresh_due = 1;
+  }
+  return TSC_OK;
 }
 int tsc_control_set_endpoints(tsc_control *control,
                                const tsc_endpoint *endpoints, size_t count) {
@@ -1384,9 +1468,9 @@ int tsc_control_set_endpoints(tsc_control *control,
 }
 int tsc_control_set_endpoints_typed(tsc_control *control,
     const tsc_endpoint *endpoints, const uint8_t *types, size_t count) {
-  if (!control || !control->implementation ||
-      count > TSC_CONTROL_MAX_ENDPOINTS || (count && !endpoints))
+  if (!control || !control->implementation || (count && !endpoints))
     return TSC_ERR_ARGUMENT;
+  if (count > SIZE_MAX / sizeof(*endpoints)) return TSC_ERR_SPACE;
   control_impl *c = control->implementation;
   for (size_t i = 0; i < count; i++) {
     if (types && types[i] > 5) return TSC_ERR_ARGUMENT;
@@ -1395,10 +1479,23 @@ int tsc_control_set_endpoints_typed(tsc_control *control,
     if (r)
       return fail(c, r, "invalid advertised endpoint");
   }
-  if (count)
-    memcpy(c->endpoints, endpoints, count * sizeof(*endpoints));
-  for (size_t i = 0; i < count; ++i) c->endpoint_types[i] = types ? types[i] : 1;
-  c->endpoint_count = count;
+  tsc_endpoint *copy = count ? malloc(count * sizeof(*copy)) : NULL;
+  uint8_t *kinds = count ? malloc(count) : NULL;
+  if (count && (!copy || !kinds)) {
+    free(copy);
+    free(kinds);
+    return TSC_ERR_SPACE;
+  }
+  if (count) {
+    memcpy(copy, endpoints, count * sizeof(*copy));
+    if (types) memcpy(kinds, types, count);
+    else memset(kinds, 1, count);
+  }
+  free(c->endpoints);
+  free(c->endpoint_types);
+  c->config.endpoints = c->endpoints = copy;
+  c->config.endpoint_types = c->endpoint_types = kinds;
+  c->config.endpoint_count = c->endpoint_count = count;
   return TSC_OK;
 }
 const tsc_control_map *tsc_control_get_map(const tsc_control *control) {
@@ -1417,20 +1514,14 @@ void tsc_control_close(tsc_control *control) {
   control_impl *c = control->implementation;
   tsc_stream_close(&c->stream);
   tsc_noise_clear(&c->noise);
+  free(c->endpoints);
+  free(c->endpoint_types);
   scratch_close(c);
-#if TSC_CONTROL_DYNAMIC_PEERS
   map_storage_clear(c);
-#endif
   tsc_crypto_zero(c, sizeof(*c));
   free(c);
   control->implementation = NULL;
 }
 
 size_t tsc_control_memory_size(void) { return sizeof(control_impl); }
-size_t tsc_control_scratch_size(void) {
-#if TSC_CONTROL_DYNAMIC_SCRATCH
-  return sizeof(control_scratch);
-#else
-  return 0;
-#endif
-}
+size_t tsc_control_scratch_size(void) { return INITIAL_REQUEST_SIZE; }

@@ -1,13 +1,16 @@
 #include "tailscalec/policy.h"
+#include "control/json.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* This schema-specific reader never constructs a JSON tree. The largest
- * temporary string is one IPv6 range; recursion and allocations are absent. */
+ * temporary string is one IPv6 range; capability objects use transient tokens. */
 typedef struct {
     const uint8_t *data;
     size_t length;
     size_t position;
+    int unsupported;
 } policy_reader;
 
 static void whitespace(policy_reader *r)
@@ -44,14 +47,14 @@ static int hex_digit(uint8_t c)
     return -1;
 }
 
-static int string(policy_reader *r, char *out, size_t capacity)
+static int string(policy_reader *r, char *out, size_t capacity, int source)
 {
     size_t used = 0;
     if (!consume(r, '"')) return TSC_ERR_PROTOCOL;
     while (r->position < r->length) {
         unsigned c = r->data[r->position++];
         if (c == '"') {
-            if (used >= capacity) return TSC_ERR_SPACE;
+            if (used >= capacity) return TSC_ERR_PROTOCOL;
             out[used] = '\0';
             return TSC_OK;
         }
@@ -83,7 +86,12 @@ static int string(policy_reader *r, char *out, size_t capacity)
             }
         }
         if (c > 0x7f) return TSC_ERR_UNSUPPORTED;
-        if (used + 1 >= capacity) return TSC_ERR_SPACE;
+        if (used + 1 >= capacity) {
+            /* A capability name may exceed the longest valid IP range.
+             * Validate the rest without retaining its unused suffix. */
+            if (source && used >= 4 && !memcmp(out, "cap:", 4)) continue;
+            return TSC_ERR_PROTOCOL;
+        }
         out[used++] = (char)c;
     }
     return TSC_ERR_PROTOCOL;
@@ -198,8 +206,7 @@ static int address(const char *begin, const char *end, uint8_t out[16],
 
 static void store_address(uint8_t *out, const uint8_t value[16], uint8_t family)
 {
-    /* An IPv4 build keeps no IPv6 address bytes. Its family tag makes such
-     * entries nonmatching, after their complete syntax has been checked. */
+    /* IPv4 builds validate IPv6 syntax and discard those entries. */
     if (family == TSC_AF_IPV4) memcpy(out, value, 4);
 #if TSC_ENABLE_IPV6
     else memcpy(out, value, 16);
@@ -258,7 +265,7 @@ static int prefix(const char *text, tsc_policy_prefix *out)
     return TSC_OK;
 }
 
-/* Only semantically empty legacy/capability fields are accepted. */
+/* Only semantically empty legacy fields are accepted. */
 static int empty_array(policy_reader *r)
 {
     if (literal_null(r)) return TSC_OK;
@@ -266,21 +273,143 @@ static int empty_array(policy_reader *r)
     return consume(r, ']') ? TSC_OK : TSC_ERR_UNSUPPORTED;
 }
 
+/* Reserve space for one more item. Leave ownership with the caller on
+ * failure so the entire partially parsed policy can be discarded. */
+static void *reserve_one(void *items, size_t count, size_t *capacity, size_t width)
+{
+    size_t limit = SIZE_MAX / width;
+    size_t next;
+    void *grown;
+    if (count < *capacity) return items;
+    if (count >= limit) return NULL;
+    next = count ? (count > limit / 2 ? limit : count * 2) : 1;
+    grown = realloc(items, next * width);
+    if (grown) *capacity = next;
+    return grown;
+}
+
+/* Source prefixes and IP ranges can overlap arbitrarily. Convert them to
+ * disjoint intervals so a single binary search suffices per packet. */
+static void as_range(tsc_policy_prefix *p)
+{
+    unsigned i, bits = p->bits;
+    unsigned width = p->family == TSC_AF_IPV4 ? 4 : sizeof(p->address);
+    if (p->is_range || !p->family) return;
+    for (i = 0; i < width; ++i) {
+        unsigned n = bits > 8 ? 8 : bits;
+        uint8_t mask = (uint8_t)(0xffu << (8 - n));
+        p->address[i] &= mask;
+        p->end_address[i] = (uint8_t)(p->address[i] | ~mask);
+        bits -= n;
+    }
+    p->bits = 0;
+    p->is_range = 1;
+}
+
+static int compare_sources(const void *left, const void *right)
+{
+    const tsc_policy_prefix *a = left, *b = right;
+    if (a->family != b->family) return (int)a->family - (int)b->family;
+    return memcmp(a->address, b->address, sizeof(a->address));
+}
+
+static void merge_sources(tsc_policy_rule *rule)
+{
+    size_t i, used = 1;
+    if (rule->source_count < 2) return;
+    qsort(rule->sources, rule->source_count, sizeof(*rule->sources), compare_sources);
+    for (i = 1; i < rule->source_count; ++i) {
+        tsc_policy_prefix *prev = &rule->sources[used - 1];
+        const tsc_policy_prefix *p = &rule->sources[i];
+        if (p->family != prev->family ||
+            memcmp(p->address, prev->end_address, sizeof(p->address)) > 0) {
+            rule->sources[used++] = *p;
+        } else if (memcmp(p->end_address, prev->end_address, sizeof(p->address)) > 0) {
+            memcpy(prev->end_address, p->end_address, sizeof(p->address));
+        }
+    }
+    rule->source_count = used;
+}
+
+/* CapGrant carries application capabilities, not packet permissions.
+ * Validate the array one object at a time, retaining no capability data. */
+static int cap_grants(policy_reader *r)
+{
+    size_t capacity = 0;
+    tsc_json_token *tokens = NULL;
+    int result = TSC_OK;
+    if (literal_null(r)) return TSC_OK;
+    if (!consume(r, '[')) return TSC_ERR_PROTOCOL;
+    if (consume(r, ']')) return TSC_OK;
+    r->unsupported = 1;
+    for (;;) {
+        size_t count, consumed;
+        whitespace(r);
+        if (r->position == r->length || r->data[r->position] != '{') {
+            result = TSC_ERR_PROTOCOL;
+            break;
+        }
+        for (;;) {
+            tsc_json_token *grown;
+            result = tsc_json_parse_value((const char *)r->data + r->position,
+                r->length - r->position, tokens, capacity, &count, &consumed);
+            if (result != TSC_ERR_SPACE) break;
+            grown = reserve_one(tokens, capacity, &capacity, sizeof(*tokens));
+            if (!grown) break;
+            tokens = grown;
+        }
+        if (result != TSC_OK) break;
+        r->position += consumed;
+        if (consume(r, ']')) break;
+        if (!consume(r, ',')) {
+            result = TSC_ERR_PROTOCOL;
+            break;
+        }
+    }
+    free(tokens);
+    return result == TSC_ERR_TRUNCATED ? TSC_ERR_PROTOCOL : result;
+}
+
 static int sources(policy_reader *r, tsc_policy_rule *rule)
 {
-    int result;
+    size_t capacity = 0;
     if (literal_null(r)) return TSC_OK;
     if (!consume(r, '[')) return TSC_ERR_PROTOCOL;
     if (consume(r, ']')) return TSC_OK;
     do {
         char text[128];
-        if (rule->source_count == TSC_MAX_FILTER_SOURCES) return TSC_ERR_SPACE;
-        result = string(r, text, sizeof(text));
+        tsc_policy_prefix p;
+        int result = string(r, text, sizeof(text), 1);
         if (result != TSC_OK) return result;
-        result = prefix(text, &rule->sources[rule->source_count]);
-        if (result != TSC_OK) return result;
-        rule->source_count++;
-        if (consume(r, ']')) return TSC_OK;
+        if (strncmp(text, "cap:", 4) == 0) {
+            if (!text[4]) return TSC_ERR_PROTOCOL;
+            r->unsupported = 1;
+        } else {
+            result = prefix(text, &p);
+            if (result != TSC_OK) return result;
+        }
+        /* Even after a wildcard, validate every remaining entry. */
+        if (!r->unsupported && (TSC_ENABLE_IPV6 || p.family != TSC_AF_IPV6) &&
+            (!rule->source_count || rule->sources[0].family)) {
+            tsc_policy_prefix *items;
+            if (!p.family) rule->source_count = 0;
+            items = reserve_one(rule->sources, rule->source_count,
+                                &capacity, sizeof(*items));
+            if (!items) return TSC_ERR_SPACE;
+            rule->sources = items;
+            as_range(&p);
+            rule->sources[rule->source_count++] = p;
+        }
+        if (consume(r, ']')) {
+            if (r->unsupported) return TSC_OK;
+            merge_sources(rule);
+            if (rule->source_count && rule->source_count < capacity) {
+                tsc_policy_prefix *trimmed = realloc(rule->sources,
+                    rule->source_count * sizeof(*trimmed));
+                if (trimmed) rule->sources = trimmed;
+            }
+            return TSC_OK;
+        }
     } while (consume(r, ','));
     return TSC_ERR_PROTOCOL;
 }
@@ -293,7 +422,7 @@ static int ports(policy_reader *r, tsc_policy_destination *destination)
         char key[16];
         unsigned value;
         unsigned field;
-        int result = string(r, key, sizeof(key));
+        int result = string(r, key, sizeof(key), 0);
         if (result != TSC_OK) return result;
         if (!consume(r, ':')) return TSC_ERR_PROTOCOL;
         if (strcmp(key, "First") == 0) field = 1;
@@ -321,7 +450,7 @@ static int destination(policy_reader *r, tsc_policy_destination *out)
     do {
         char key[16];
         unsigned field;
-        int result = string(r, key, sizeof(key));
+        int result = string(r, key, sizeof(key), 0);
         if (result != TSC_OK) return result;
         if (!consume(r, ':')) return TSC_ERR_PROTOCOL;
         if (strcmp(key, "IP") == 0) field = 1;
@@ -332,7 +461,7 @@ static int destination(policy_reader *r, tsc_policy_destination *out)
         fields |= field;
         if (field == 1) {
             char text[128];
-            result = string(r, text, sizeof(text));
+            result = string(r, text, sizeof(text), 0);
             if (result == TSC_OK) result = prefix(text, &out->prefix);
         } else if (field == 2) result = ports(r, out);
         else result = literal_null(r) ? TSC_OK : TSC_ERR_UNSUPPORTED;
@@ -344,16 +473,22 @@ static int destination(policy_reader *r, tsc_policy_destination *out)
 
 static int destinations(policy_reader *r, tsc_policy_rule *rule)
 {
+    size_t capacity = 0;
     int result;
     if (literal_null(r)) return TSC_OK;
     if (!consume(r, '[')) return TSC_ERR_PROTOCOL;
     if (consume(r, ']')) return TSC_OK;
     do {
-        if (rule->destination_count == TSC_MAX_FILTER_DESTINATIONS)
-            return TSC_ERR_SPACE;
-        result = destination(r, &rule->destinations[rule->destination_count]);
+        tsc_policy_destination target = {0};
+        result = destination(r, &target);
         if (result != TSC_OK) return result;
-        rule->destination_count++;
+        if (!r->unsupported && (TSC_ENABLE_IPV6 || target.prefix.family != TSC_AF_IPV6)) {
+            tsc_policy_destination *items = reserve_one(rule->destinations,
+                rule->destination_count, &capacity, sizeof(*items));
+            if (!items) return TSC_ERR_SPACE;
+            rule->destinations = items;
+            rule->destinations[rule->destination_count++] = target;
+        }
         if (consume(r, ']')) return TSC_OK;
     } while (consume(r, ','));
     return TSC_ERR_PROTOCOL;
@@ -396,7 +531,7 @@ static int rule(policy_reader *r, tsc_policy_rule *out)
     do {
         char key[24];
         unsigned field;
-        int result = string(r, key, sizeof(key));
+        int result = string(r, key, sizeof(key), 0);
         if (result != TSC_OK) return result;
         if (!consume(r, ':')) return TSC_ERR_PROTOCOL;
         if (strcmp(key, "SrcIPs") == 0) field = 1;
@@ -410,6 +545,7 @@ static int rule(policy_reader *r, tsc_policy_rule *out)
         if (field == 1) result = sources(r, out);
         else if (field == 2) result = destinations(r, out);
         else if (field == 4) result = protocols(r, out);
+        else if (field == 16) result = cap_grants(r);
         else result = empty_array(r);
         if (result != TSC_OK) return result;
         if (consume(r, '}')) {
@@ -420,13 +556,55 @@ static int rule(policy_reader *r, tsc_policy_rule *out)
     return TSC_ERR_PROTOCOL;
 }
 
+static void clear_rule(tsc_policy_rule *entry)
+{
+    free(entry->sources);
+    free(entry->destinations);
+}
+
+void tsc_policy_clear(tsc_policy *policy)
+{
+    size_t i;
+    if (!policy) return;
+    for (i = 0; i < policy->rule_count; ++i) clear_rule(&policy->rules[i]);
+    free(policy->rules);
+    memset(policy, 0, sizeof(*policy));
+}
+
+static int append_rule(policy_reader *reader, tsc_policy *policy)
+{
+    tsc_policy_rule entry = {0};
+    tsc_policy_rule *items;
+    int result;
+    reader->unsupported = 0;
+    result = rule(reader, &entry);
+    if (result != TSC_OK || reader->unsupported ||
+        !entry.source_count || !entry.destination_count) {
+        clear_rule(&entry);
+        if (result == TSC_OK && reader->unsupported) {
+            if (policy->unsupported_rule_count == SIZE_MAX) return TSC_ERR_SPACE;
+            ++policy->unsupported_rule_count;
+        }
+        return result;
+    }
+    items = reserve_one(policy->rules, policy->rule_count,
+                        &policy->rule_capacity, sizeof(*items));
+    if (!items) {
+        clear_rule(&entry);
+        return TSC_ERR_SPACE;
+    }
+    policy->rules = items;
+    policy->rules[policy->rule_count++] = entry;
+    return TSC_OK;
+}
+
 int tsc_policy_append_json(tsc_policy *policy, const uint8_t *json, size_t length)
 {
     policy_reader reader;
     int result = TSC_OK;
     if (!policy) return TSC_ERR_ARGUMENT;
-    if (!json || policy->rule_count > TSC_MAX_FILTER_RULES) {
-        memset(policy, 0, sizeof(*policy));
+    if (!json) {
+        tsc_policy_clear(policy);
         return TSC_ERR_ARGUMENT;
     }
     reader.data = json;
@@ -436,15 +614,8 @@ int tsc_policy_append_json(tsc_policy *policy, const uint8_t *json, size_t lengt
         if (!consume(&reader, '[')) result = TSC_ERR_PROTOCOL;
         else if (!consume(&reader, ']')) {
             do {
-                if (policy->rule_count == TSC_MAX_FILTER_RULES) {
-                    result = TSC_ERR_SPACE;
-                    break;
-                }
-                memset(&policy->rules[policy->rule_count], 0,
-                       sizeof(policy->rules[policy->rule_count]));
-                result = rule(&reader, &policy->rules[policy->rule_count]);
+                result = append_rule(&reader, policy);
                 if (result != TSC_OK) break;
-                policy->rule_count++;
                 if (consume(&reader, ']')) break;
                 if (!consume(&reader, ',')) {
                     result = TSC_ERR_PROTOCOL;
@@ -455,14 +626,14 @@ int tsc_policy_append_json(tsc_policy *policy, const uint8_t *json, size_t lengt
     }
     whitespace(&reader);
     if (result == TSC_OK && reader.position != length) result = TSC_ERR_PROTOCOL;
-    if (result != TSC_OK) memset(policy, 0, sizeof(*policy));
+    if (result != TSC_OK) tsc_policy_clear(policy);
     return result;
 }
 
 int tsc_policy_parse_json(tsc_policy *policy, const uint8_t *json, size_t length)
 {
     if (!policy) return TSC_ERR_ARGUMENT;
-    memset(policy, 0, sizeof(*policy));
+    tsc_policy_clear(policy);
     return tsc_policy_append_json(policy, json, length);
 }
 
@@ -487,12 +658,32 @@ static int prefix_matches(const tsc_policy_prefix *p, unsigned family,
     return (p->address[whole] & mask) == (address[whole] & mask);
 }
 
+static int source_matches(const tsc_policy_rule *rule, unsigned family,
+                          const uint8_t *address)
+{
+    size_t lo = 0, hi = rule->source_count;
+    size_t width = family == TSC_AF_IPV4 ? 4 : 16;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const tsc_policy_prefix *p = &rule->sources[mid];
+        if (!p->family) return 1;
+        if (family < p->family ||
+            (family == p->family && memcmp(address, p->address, width) < 0))
+            hi = mid;
+        else if (family > p->family || memcmp(address, p->end_address, width) > 0)
+            lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+
 int tsc_policy_allows(const tsc_policy *policy, unsigned ip_version,
                       const uint8_t *src, const uint8_t *dst,
                       uint8_t ip_protocol, uint16_t destination_port)
 {
     size_t i;
-    if (!policy || !src || !dst || policy->rule_count > TSC_MAX_FILTER_RULES)
+    if (!policy || !src || !dst || !policy->rules ||
+        policy->rule_count > policy->rule_capacity)
         return 0;
     if (ip_version != TSC_AF_IPV4 && ip_version != TSC_AF_IPV6) return 0;
 #if !TSC_ENABLE_IPV6
@@ -500,19 +691,12 @@ int tsc_policy_allows(const tsc_policy *policy, unsigned ip_version,
 #endif
     for (i = 0; i < policy->rule_count; i++) {
         const tsc_policy_rule *r = &policy->rules[i];
-        size_t s;
         size_t d;
-        int source_matches = 0;
-        if (r->source_count > TSC_MAX_FILTER_SOURCES ||
-            r->destination_count > TSC_MAX_FILTER_DESTINATIONS) return 0;
+        if ((r->source_count && !r->sources) ||
+            (r->destination_count && !r->destinations)) return 0;
         if (!(r->protocols[ip_protocol / 8] & (1u << (ip_protocol % 8))))
             continue;
-        for (s = 0; s < r->source_count; s++)
-            if (prefix_matches(&r->sources[s], ip_version, src)) {
-                source_matches = 1;
-                break;
-            }
-        if (!source_matches) continue;
+        if (!source_matches(r, ip_version, src)) continue;
         for (d = 0; d < r->destination_count; d++) {
             const tsc_policy_destination *target = &r->destinations[d];
             if (!prefix_matches(&target->prefix, ip_version, dst)) continue;
